@@ -696,6 +696,28 @@ class CLITests(unittest.TestCase):
             self.assertEqual(default.returncode, 0, default.stderr)
             self.assertEqual(json.loads(default.stdout)["record_counts"], {})
 
+    def test_shadow_status_command(self):
+        database = self.repo / "shadow.sqlite"
+        records = Records(database)
+        records.add("optimizer", "orphan", {"duration": 9})
+        before = database.read_bytes()
+        result = self.cli("shadow-status", database)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        expected = {"optimizer_comparisons": [], "uncorrelated_optimizer": [
+            {"record_id": stable_id("optimizer", "orphan"), "payload": {"duration": 9}}],
+            "shadow_candidates": [], "promotion_ready": False}
+        self.assertEqual(result.stdout, json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n")
+        self.assertEqual(database.read_bytes(), before)
+
+        missing = self.repo / "missing" / "shadow.sqlite"
+        result = self.cli("shadow-status", missing)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("agent-flow:", result.stderr)
+        self.assertIn(str(missing), result.stderr)
+        self.assertFalse(missing.parent.exists())
+
     def test_history_command(self):
         database = self.repo / "history.sqlite"
         store = StateStore(self.repo / "history-run" / "state.json")

@@ -22,7 +22,7 @@ from .harness import MEMORY_KIB, check_contracts, detect_write_conflicts, mem_av
 from .manager import run_goal
 from .notify import export_pending_approvals
 from .records import Records, stable_id
-from .report import calibrate_eta, format_digest, run_status, summarize_history, summarize_records, summarize_run
+from .report import calibrate_eta, format_digest, run_status, summarize_history, summarize_records, summarize_run, summarize_shadow
 from .runner import Limits, Verification
 from .schema import Goal, PlanManifest, ValidationError, _identifier
 from .state import StateStore
@@ -276,6 +276,8 @@ def main(argv: list[str] | None = None) -> int:
     status.add_argument("--records-db", type=Path)
     records = commands.add_parser("records", help="summarize a records database")
     records.add_argument("db_path", type=Path)
+    shadow = commands.add_parser("shadow-status", help="summarize shadow evaluations")
+    shadow.add_argument("db_path", type=Path)
     history = commands.add_parser("history", help="summarize run history")
     history.add_argument("db_path", type=Path)
     calibrate = commands.add_parser("calibrate", help="calibrate ETA estimates")
@@ -400,6 +402,9 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             case "records":
                 print(json.dumps(summarize_records(args.db_path), sort_keys=True, separators=(",", ":")))
+                return 0
+            case "shadow-status":
+                print(json.dumps(summarize_shadow(args.db_path), sort_keys=True, separators=(",", ":")))
                 return 0
             case "history":
                 print(json.dumps(summarize_history(args.db_path), sort_keys=True, separators=(",", ":")))
