@@ -66,7 +66,8 @@ def _run(args):
     config = CodexConfig(codex_bin=str(Path(binary).absolute()), auth_source=auth,
                          launcher_path=launcher_path)
     planner = manifest if manifest is not None else codex_planner(
-        config, repo=repo, model=args.planner_model, effort=args.planner_effort)
+        config, repo=repo, model=args.planner_model, effort=args.planner_effort,
+        usage_path=directory / "planner_usage.json")
 
     def verify(checkout, _):
         result = subprocess.run(args.verify_cmd, cwd=checkout, shell=True,

@@ -12,6 +12,7 @@ import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from ._worker import atomic_json
 from .harness import build_codex_home, worker_environment
 from .records import Decision
 from .runner import Attempt, LocalGit, LocalProcesses
@@ -125,7 +126,7 @@ def _planner_output(argv, checkout, environment, prompt):
 
 
 def codex_planner(config: CodexConfig, *, repo: str | Path | None = None,
-                  model="gpt-6.2-sol", effort="low"):
+                  model="gpt-6.2-sol", effort="low", usage_path: str | Path | None = None):
     """Return a read-only planner callable for manager.run_goal."""
 
     def plan(goal: Goal, decision: Decision) -> PlanManifest:
@@ -147,6 +148,8 @@ def codex_planner(config: CodexConfig, *, repo: str | Path | None = None,
             output = _planner_output(argv, checkout, environment, _planner_prompt(goal, decision))
 
         final = None
+        totals = dict.fromkeys(("input_tokens", "cached_input_tokens", "output_tokens",
+                                "reasoning_output_tokens"), 0)
         try:
             for line in output.splitlines():
                 event = json.loads(line)
@@ -154,6 +157,12 @@ def codex_planner(config: CodexConfig, *, repo: str | Path | None = None,
                     raise ValidationError("Codex planner event must be an object")
                 if event.get("type") == "turn.failed":
                     raise ValidationError("Codex planner turn failed")
+                if event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
+                    usage = event["usage"]
+                    for field in totals:
+                        value = usage.get(field, 0)
+                        if type(value) is int and value >= 0:
+                            totals[field] += value
                 item = event.get("item")
                 if (event.get("type") == "item.completed" and isinstance(item, dict)
                         and item.get("type") == "agent_message"):
@@ -165,6 +174,8 @@ def codex_planner(config: CodexConfig, *, repo: str | Path | None = None,
             raise ValidationError(f"invalid Codex planner output: {exc}") from exc
         if manifest.goal != goal:
             raise ValidationError("Codex planner changed the intake goal")
+        if usage_path is not None:
+            atomic_json(Path(usage_path), totals)
         return manifest
 
     return plan
