@@ -155,9 +155,55 @@ class RunnerTests(unittest.TestCase):
         env = processes.attempts[0].environment
         self.assertEqual(env["PATH"], "/override")
         self.assertEqual(env["PYTHONPATH"], "/modules")
-        self.assertEqual(env["WORKER_HOST_VALUE"], "inherited")
+        self.assertNotIn("WORKER_HOST_VALUE", env)
         self.assertNotEqual(env["HOME"], "/host")
         self.assertTrue(processes.attempts[0].path_overridden)
+
+    def test_resume_updates_runtime_overrides_and_preserves_identity(self):
+        class CrashBeforeLaunch(FakeProcesses):
+            def launch(self, attempt, lock_fd):
+                raise SimulatedCrash
+
+        manifest = PlanManifest(self.goal, (TaskUnit("a", "work", ()),), RULES)
+        directory = self.root / "overrides"
+        with self.assertRaises(SimulatedCrash):
+            Runner(self.repo, directory, manifest, "overrides", CrashBeforeLaunch(None),
+                   lambda *_: Verification(True, "ok"), meminfo=self.meminfo).run()
+        processes = FakeProcesses(lambda _, now: Observation(now, now, 0))
+        limits = Limits(tool_seconds=17)
+        runner = Runner(self.repo, directory, manifest, "overrides", processes,
+                        lambda *_: Verification(True, "ok"), meminfo=self.meminfo,
+                        limits=limits, worker_model="new-model", worker_effort="high",
+                        clock=lambda: processes.now, sleep=processes.advance)
+        runner.run()
+        attempt = processes.attempts[0]
+        self.assertEqual((attempt.unit.model, attempt.unit.effort, attempt.tool_seconds),
+                         ("new-model", "high", 17))
+        saved = json.loads((directory / "plan.json").read_text())
+        self.assertEqual(saved["worker_overrides"], {"model": "new-model", "effort": "high"})
+        self.assertEqual(saved["limits"]["tool_seconds"], 17)
+        for field, value in (("run_id", "other"), ("repo", "/other"),
+                             ("manifest", {}), ("policy", {}), ("context", {"x": 1}),
+                             ("partial_verification", True)):
+            with self.subTest(field=field):
+                (directory / "plan.json").write_text(json.dumps({**saved, field: value}))
+                with self.assertRaises(ValidationError):
+                    runner._setup()
+        (directory / "plan.json").write_text(json.dumps(saved))
+
+    def test_resume_legacy_plan_without_worker_overrides(self):
+        processes = FakeProcesses(lambda _, now: Observation(now, now, 0))
+        runner = self.runner((TaskUnit("a", "work", ()),), processes)
+        runner._setup()
+        path = runner.directory / "plan.json"
+        saved = json.loads(path.read_text())
+        saved.pop("worker_overrides", None)
+        path.write_text(json.dumps(saved))
+        resumed = Runner(self.repo, runner.directory, runner.manifest, runner.run_id, processes,
+                         lambda *_: Verification(True, "ok"), meminfo=self.meminfo,
+                         worker_model="model")
+        resumed._setup()
+        self.assertEqual(json.loads(path.read_text())["worker_overrides"], {"model": "model"})
 
     def test_parallel_processes_and_dependencies(self):
         def script(attempt, now):

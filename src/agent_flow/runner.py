@@ -502,7 +502,9 @@ class Runner:
             atomic_json(plan_path, {**identity_data, "base": base})
         else:
             base = saved["base"]
-            if saved != {**identity_data, "base": base}:
+            frozen_saved = {k: v for k, v in saved.items() if k not in {"limits", "worker_overrides"}}
+            frozen_current = {k: v for k, v in identity_data.items() if k not in {"limits", "worker_overrides"}}
+            if frozen_saved != {**frozen_current, "base": base}:
                 raise ValidationError("run identity, plan, and execution policy are immutable")
         initial = RunState.for_manifest(self.run_id, self.manifest)
         try:
@@ -512,6 +514,8 @@ class Runner:
         if (self.state.run_id != initial.run_id or self.state.goal_id != initial.goal_id
                 or self.state.unit_statuses.keys() != initial.unit_statuses.keys()):
             raise ValidationError("run journal does not belong to the frozen plan")
+        if saved is not None:
+            atomic_json(plan_path, {**identity_data, "base": base})
         if not self.integration.exists():
             if self.state.event_sequence:
                 raise ValidationError("journaled run has lost its integration repository")
@@ -573,8 +577,7 @@ class Runner:
             atomic_json(prompt_path, prompt)
         self.git.exclude(checkout, data["base"])
         codex_home = build_codex_home(home)
-        environment = dict(os.environ) if self.extra_env is not None else {}
-        environment.update(worker_environment(codex_home, launcher_path=self.launcher_path))
+        environment = worker_environment(codex_home, launcher_path=self.launcher_path)
         environment.update({"PYTHONDONTWRITEBYTECODE": "1", "GIT_ALLOW_PROTOCOL": "file",
                             "GIT_TERMINAL_PROMPT": "0"})
         if self.extra_env is not None:
