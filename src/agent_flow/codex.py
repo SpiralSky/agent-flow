@@ -95,7 +95,9 @@ def _planner_prompt(goal: Goal, decision: Decision) -> str:
         "optional provides list of symbols), model, effort (low, medium, high, xhigh), "
         "resource_class (light or heavy), and tags (3 to 4 compact string values keyed by "
         "complexity, coupling, test_weight, or domain). Use the supplied policy to choose "
-        "unit profiles and align the work with the acceptance criteria.\n\n"
+        "unit profiles and align the work with the acceptance criteria. "
+        "Any documentation or test unit that verifies a newly added CLI command or "
+        "symbol must list the implementing unit's ID in depends_on.\n\n"
         + json.dumps(inputs, ensure_ascii=False)
     )
 
