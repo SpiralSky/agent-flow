@@ -246,6 +246,87 @@ class CLITests(unittest.TestCase):
             "output_tokens": 5, "reasoning_output_tokens": 2,
         })
 
+    def test_planned_run_persists_settings_and_resumes_without_planning(self):
+        original, updated = "def value(): return 0\n", "def value(): return 42\n"
+        repo, run_dir, args = self.run_command("value.py", original, updated)
+        auth = self.repo / "auth.json"
+        auth.write_text('{"token":"secret-fixture"}')
+        verify = "grep -qx 'def value(): return 42' value.py"
+        args.extend(["--auth-source", str(auth), "--tool-timeout", "12"])
+        result = self.invoke_run(args, verify)
+        self.check_run(result, repo, run_dir, "value.py", updated, passed=True)
+        settings_text = (run_dir / "run_config.json").read_text()
+        settings = json.loads(settings_text)
+        intake = json.loads((run_dir / "intake.json").read_text())
+        frozen = json.loads((run_dir / "manifest.json").read_text())
+        self.assertEqual(frozen, intake["manifest"])
+        self.assertEqual(settings, {
+            "repo": str(repo.resolve()), "run_id": intake["run_id"], "verify_cmd": verify,
+            "tool_timeout": 12, "codex_bin": str((self.repo / "fake-codex").resolve()),
+            "auth_source": str(auth.resolve()), "records_db": None,
+            "model": "worker-fixture", "effort": "medium",
+            "planner_model": "planner-fixture", "planner_effort": "high",
+        })
+        self.assertNotIn("secret-fixture", settings_text)
+        manifest_bytes = (run_dir / "manifest.json").read_bytes()
+        with patch("agent_flow.cli.codex_planner", side_effect=AssertionError("planner called")):
+            resumed = self.cli("resume", run_dir)
+        self.check_run(resumed, repo, run_dir, "value.py", updated, passed=True)
+        self.assertEqual((run_dir / "manifest.json").read_bytes(), manifest_bytes)
+
+    def test_resume_missing_metadata_reports_clean_error(self):
+        run_dir = self.repo / "missing-run"
+        run_dir.mkdir()
+        for missing in ("manifest.json", "run_config.json"):
+            with self.subTest(missing=missing):
+                manifest_path = run_dir / "manifest.json"
+                if missing == "run_config.json":
+                    manifest_path.write_text(self.plan.to_json())
+                result = self.cli("resume", run_dir)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("agent-flow:", result.stderr)
+                self.assertIn(missing, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_resume_overrides_saved_settings(self):
+        repo, run_dir, args = self.run_command("value.py", "def value(): return 0\n",
+                                               "def value(): return 42\n")
+        initial = self.invoke_run(args, "true")
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        frozen = PlanManifest.from_json((run_dir / "manifest.json").read_text())
+        intake = json.loads((run_dir / "intake.json").read_text())
+        auth = self.repo / "override-auth.json"
+        auth.write_text('{}')
+        database = self.repo / "override.sqlite"
+        binary = self.repo / "fake-codex"
+        managed = SimpleNamespace(
+            run=SimpleNamespace(state=SimpleNamespace(status="failed", unit_statuses={"update": "passed"}),
+                                commit="commit", integration_repo=run_dir / "integration"),
+            decision_id="decision", record_ids=("one",),
+        )
+        with patch("agent_flow.cli.codex_planner", side_effect=AssertionError("planner called")), \
+                patch("agent_flow.cli.run_goal", return_value=managed) as run_goal:
+            result = self.cli("resume", run_dir, "--verify-cmd", "false", "--tool-timeout", "3.5",
+                              "--codex-bin", binary, "--auth-source", auth, "--records-db", database,
+                              "--model", "override-worker", "--effort", "high",
+                              "--planner-model", "override-planner", "--planner-effort", "medium")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "status": "failed", "commit": "commit", "integration_repo": str(run_dir / "integration"),
+            "unit_statuses": {"update": "passed"}, "decision_id": "decision", "record_count": 1,
+        })
+        call = run_goal.call_args
+        self.assertEqual(call.args, (repo.resolve(), run_dir.resolve(), intake["run_id"], frozen.goal))
+        self.assertEqual(call.kwargs["planner"], frozen)
+        self.assertEqual(call.kwargs["limits"].tool_seconds, 3.5)
+        self.assertEqual((call.kwargs["worker_model"], call.kwargs["worker_effort"]),
+                         ("override-worker", "high"))
+        self.assertEqual(call.kwargs["processes"].config.auth_source, auth.resolve())
+        self.assertEqual(call.kwargs["processes"].config.codex_bin, str(binary.resolve()))
+        self.assertFalse(call.kwargs["verify"](repo, frozen).passed)
+        self.assertTrue(database.exists())
+
     def test_run_exits_one_when_shell_verification_fails(self):
         original, updated = "def value(): return 0\n", "def value(): return 42\n"
         repo, run_dir, args = self.run_command("value.py", original, updated)
