@@ -386,13 +386,16 @@ def _topological(units):
     return tuple(result)
 
 
+_ETA_SCALE_UNSET = object()
+
+
 class Runner:
     def __init__(self, repo, run_dir, manifest: PlanManifest, run_id: str, processes: Processes,
                  verify: Verifier, *, git: Git | None = None, policy: DecisionPolicy | None = None,
                  approvals: Approvals | None = None, limits=Limits(), meminfo="/proc/meminfo",
                  clock=time.monotonic, sleep=time.sleep, launcher_path=os.defpath,
                  run_context=None, verify_partial=None, worker_model=None, worker_effort=None,
-                 eta_calibrator=None):
+                 eta_calibrator=None, eta_scale=_ETA_SCALE_UNSET):
         self.repo = Path(repo).resolve(strict=True)
         self.directory = Path(run_dir).resolve()
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -405,7 +408,7 @@ class Runner:
         self.verify = verify
         self.verify_partial = verify_partial
         self.git = LocalGit() if git is None else git
-        self.eta_calibrator = eta_calibrator
+        self.eta_calibrator = eta_calibrator if eta_scale is _ETA_SCALE_UNSET else eta_scale
         try:
             root_commit = getattr(self.git, "root_commit", None)
             self.repository_id = root_commit(self.repo) if callable(root_commit) else None
@@ -560,6 +563,7 @@ class Runner:
             base=self.base if self.manifest.mode == "pick_best" else self._current(),
             guidance=guidance, reason=reason, model=unit.model, effort=unit.effort,
             tags=json.dumps(unit.tags, sort_keys=True), repository_id=self.repository_id,
+            repo_key=self.repository_id,
             raw_eta_seconds=raw_eta, eta_multiplier=multiplier, eta_seconds=eta,
             deadline_seconds=self.policy.deadline_seconds(eta),
             reserved_kib=self.limits.heavy_kib if unit.resource_class == "heavy" else MEMORY_KIB["light"],

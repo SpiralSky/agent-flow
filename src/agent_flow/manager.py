@@ -10,6 +10,7 @@ from pathlib import Path
 from ._worker import atomic_json
 from .optimizer import Comparison, optimize
 from .records import Decision, Records
+from .report import eta_multiplier
 from .runner import RunResult, Runner, _read
 from .schema import DecisionPolicy, Goal, PlanManifest, ValidationError
 
@@ -34,6 +35,13 @@ class ManagedResult:
     decision_id: str
     record_ids: tuple[str, ...]
     optimizer_record_ids: tuple[str, ...]
+
+
+def _safe_eta_multiplier(records_db, repo_key, model, effort):
+    try:
+        return eta_multiplier(records_db, repo_key=repo_key, model=model, effort=effort)
+    except (ValidationError, OSError):
+        return 1.0
 
 
 def run_goal(repo, run_dir, run_id, request, *, planner, processes, verify,
@@ -85,6 +93,9 @@ def run_goal(repo, run_dir, run_id, request, *, planner, processes, verify,
             optimizer_ids = optimize(evidence, comparison, evaluate, run_id=run_id, now=now(),
                                      inputs={"goal_id": goal.goal_id, "decision_id": decision_id})
             atomic_json(plan_path, {**saved, "optimizer_record_ids": optimizer_ids})
+    if "eta_scale" not in runner_options and "eta_calibrator" not in runner_options:
+        runner_options["eta_scale"] = lambda repo_key, model, effort: _safe_eta_multiplier(
+            evidence.path, repo_key, model, effort)
     # The runner independently serializes execution and checks the frozen plan.
     runner = Runner(repo, directory, manifest, run_id, processes, verify,
                     policy=decision.policy, run_context={"decision_id": decision_id}, **runner_options)

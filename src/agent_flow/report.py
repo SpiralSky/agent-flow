@@ -193,14 +193,14 @@ def calibrate_eta(records_db):
                 continue
             key = (item["run_id"], unit, attempt)
             if item["event"] == "launch_intent":
-                eta, model, effort = data.get("eta_seconds"), data.get("model"), data.get("effort")
+                eta, model, effort = data.get("raw_eta_seconds", data.get("eta_seconds")), data.get("model"), data.get("effort")
                 if (valid_number(eta, positive=True) and isinstance(model, str) and model
                         and isinstance(effort, str) and effort):
-                    launches.setdefault(key, (eta, model, effort))
+                    launches.setdefault(key, (eta, model, effort, data.get("repo_key")))
             elapsed = data.get("elapsed_seconds")
             if key in launches and key not in samples and valid_number(elapsed):
-                eta, model, effort = launches[key]
-                samples[key] = (eta, elapsed, model, effort)
+                eta, model, effort, repo_key = launches[key]
+                samples[key] = (eta, elapsed, model, effort, repo_key)
 
         def metrics(pairs):
             if not pairs:
@@ -214,14 +214,33 @@ def calibrate_eta(records_db):
                         abs(eta * ratio - elapsed) for eta, elapsed in pairs)}
 
         grouped = {}
-        for eta, elapsed, model, effort in samples.values():
+        by_repo = {}
+        for eta, elapsed, model, effort, repo_key in samples.values():
             grouped.setdefault((model, effort), []).append((eta, elapsed))
-        overall = metrics([(eta, elapsed) for eta, elapsed, _, _ in samples.values()])
+            if isinstance(repo_key, str) and repo_key:
+                by_repo.setdefault((repo_key, model, effort), []).append((eta, elapsed))
+        overall = metrics([(eta, elapsed) for eta, elapsed, _, _, _ in samples.values()])
         overall["groups"] = [{"model": model, "effort": effort, **metrics(pairs)}
                              for (model, effort), pairs in sorted(grouped.items())]
+        overall["by_repo"] = [{"repo_key": repo_key, "model": model, "effort": effort, **metrics(pairs)}
+                              for (repo_key, model, effort), pairs in sorted(by_repo.items())]
         return overall
     except (sqlite3.Error, ValueError, KeyError, TypeError, OverflowError) as exc:
         raise ValidationError(f"{database}: {exc}") from exc
+
+
+def eta_multiplier(records_db, *, repo_key, model, effort, min_samples=5, clamp=(0.25, 2.0)) -> float:
+    """Return the learned multiplier for a repository and worker configuration."""
+    if (records_db is None or not Path(records_db).expanduser().exists()
+            or any(not isinstance(value, str) or not value for value in (repo_key, model, effort))):
+        return 1.0
+    for row in calibrate_eta(records_db)["by_repo"]:
+        if (row["repo_key"], row["model"], row["effort"]) == (repo_key, model, effort):
+            ratio = row["median_ratio"]
+            if row["sample_count"] >= min_samples and math.isfinite(ratio) and ratio > 0:
+                return float(min(clamp[1], max(clamp[0], ratio)))
+            break
+    return 1.0
 
 
 

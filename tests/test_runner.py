@@ -55,6 +55,7 @@ class RunnerTests(unittest.TestCase):
                 runner.run()
                 data = next(e.data for e in runner.store.events() if e.event == "launch_intent")
                 self.assertEqual(calls, [(LocalGit().root_commit(self.repo), data["model"], data["effort"])])
+                self.assertEqual(data["repo_key"], data["repository_id"])
                 self.assertEqual((data["raw_eta_seconds"], data["eta_multiplier"], data["eta_seconds"]),
                                  (10, multiplier, expected))
                 self.assertEqual(data["deadline_seconds"], runner.policy.deadline_seconds(expected))
@@ -69,6 +70,7 @@ class RunnerTests(unittest.TestCase):
         runner.run()
         data = next(e.data for e in runner.store.events() if e.event == "launch_intent")
         self.assertIsNone(data["repository_id"])
+        self.assertIsNone(data["repo_key"])
         self.assertEqual(data["eta_seconds"], 10)
 
     def setUp(self):

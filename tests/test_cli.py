@@ -438,7 +438,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(result.stderr, "")
         metrics = {"sample_count": 1, "mae_seconds": 5, "median_ratio": 1.5,
                    "scaled_mae_seconds": 0.0}
-        expected = {**metrics, "groups": [{"model": "model", "effort": "high", **metrics}]}
+        expected = {**metrics, "groups": [{"model": "model", "effort": "high", **metrics}], "by_repo": []}
         self.assertEqual(result.stdout, json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n")
         self.assertEqual(database.read_bytes(), before)
 

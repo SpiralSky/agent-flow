@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_flow.approvals import Approvals
-from agent_flow.report import calibrate_eta, run_status, summarize_history, summarize_run
+from agent_flow.report import eta_multiplier, calibrate_eta, run_status, summarize_history, summarize_run
 from agent_flow.records import Records
 from agent_flow.schema import RunState, ValidationError
 from agent_flow.state import StateStore
@@ -256,7 +256,7 @@ class ReportTests(unittest.TestCase):
                  "mae_seconds": 0, "median_ratio": 1, "scaled_mae_seconds": 0},
                 {"model": "m", "effort": "low", "sample_count": 2,
                  "mae_seconds": 15, "median_ratio": 1, "scaled_mae_seconds": 15},
-            ]})
+            ], "by_repo": []})
         self.assertEqual(database.read_bytes(), before)
         json.dumps(calibrate_eta(database), allow_nan=False)
 
@@ -286,17 +286,63 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(calibrate_eta(database), {"sample_count": 1, "mae_seconds": 2,
             "median_ratio": 0.5, "scaled_mae_seconds": 0,
             "groups": [{"model": "m", "effort": "e", "sample_count": 1,
-                        "mae_seconds": 2, "median_ratio": 0.5, "scaled_mae_seconds": 0}]})
+                        "mae_seconds": 2, "median_ratio": 0.5, "scaled_mae_seconds": 0}], "by_repo": []})
 
     def test_calibrate_eta_empty_and_missing_database(self):
         database = self.root / "empty.sqlite"
         Records(database)
         self.assertEqual(calibrate_eta(database), {"sample_count": 0, "mae_seconds": None,
-                         "median_ratio": None, "scaled_mae_seconds": None, "groups": []})
+                         "median_ratio": None, "scaled_mae_seconds": None, "groups": [], "by_repo": []})
         missing = self.root / "absent" / "records.sqlite"
         with self.assertRaises(ValidationError):
             calibrate_eta(missing)
         self.assertFalse(missing.parent.exists())
+
+    def test_repository_calibration_and_managed_launch(self):
+        from agent_flow.manager import run_goal
+        from agent_flow.runner import Limits, LocalGit, LocalProcesses, Verification
+        from agent_flow.schema import Goal, PlanManifest, TaskUnit
+        from test_smoke_cross_repo import RULES, create_repo, worker
+
+        repo = create_repo(self.root, "repo", {"file.txt": "initial"})
+        repo_key = LocalGit().root_commit(repo)
+        records = Records(self.root / "history.sqlite")
+        unit = TaskUnit("unit", "work", (), model="gpt-6.1-terra", eta_seconds=100)
+        goal = Goal("calibration", "work", ("done",))
+        for key, elapsed, count in ((repo_key, 300, 5), ("a-repo", 10, 5), ("z-repo", 50, 4)):
+            for i in range(count):
+                run = f"{key}-{i}"
+                for seq, event, data in ((1, "launch_intent", {"raw_eta_seconds": 100, "eta_seconds": 20,
+                        "repo_key": key, "model": unit.model, "effort": unit.effort}),
+                        (2, "finished", {"elapsed_seconds": elapsed})):
+                    records.add("journal", (run, seq), {"run_id": run, "sequence": seq, "event": event,
+                                "unit_id": "unit", "data": {"attempt_id": "a", **data}})
+        rows = calibrate_eta(records.path)["by_repo"]
+        self.assertEqual([row["repo_key"] for row in rows], sorted([repo_key, "a-repo", "z-repo"]))
+        self.assertEqual(next(row for row in rows if row["repo_key"] == repo_key)["median_ratio"], 3)
+        def lookup(key, **kwargs):
+            return eta_multiplier(records.path, repo_key=key, model=unit.model, effort=unit.effort, **kwargs)
+        self.assertEqual(lookup(repo_key), 2.0)
+        self.assertEqual(lookup("a-repo"), 0.25)
+        self.assertEqual(lookup("z-repo"), 1.0)
+        self.assertEqual(lookup("unseen"), 1.0)
+        self.assertEqual(eta_multiplier(None, repo_key=repo_key, model=unit.model, effort=unit.effort), 1.0)
+        self.assertEqual(eta_multiplier(self.root / "missing", repo_key=repo_key, model=unit.model, effort=unit.effort), 1.0)
+        self.assertEqual(eta_multiplier(records.path, repo_key="", model=unit.model, effort=unit.effort), 1.0)
+        meminfo = self.root / "meminfo"
+        meminfo.write_text("MemAvailable: 16000000 kB\n")
+        for name, options, expected in (("default", {}, 2.0), ("none", {"eta_scale": None}, 1.0),
+                                        ("override", {"eta_scale": lambda *_: 0.5}, 0.5),
+                                        ("legacy", {"eta_calibrator": lambda *_: 0.75}, 0.75)):
+            directory = self.root / name
+            result = run_goal(repo, directory, name, goal, planner=PlanManifest(goal, (unit,), RULES),
+                processes=LocalProcesses(lambda _: worker("pass")), verify=lambda *_: Verification(True, "ok"),
+                records=records, meminfo=meminfo, limits=Limits(poll_seconds=0.01), **options)
+            self.assertEqual(result.run.state.status, "passed")
+            launch = next(event.data for event in StateStore(directory / "state.json").events()
+                          if event.event == "launch_intent")
+            self.assertEqual(launch["eta_multiplier"], expected)
+            self.assertEqual(launch["repo_key"], repo_key)
 
     def test_missing_run_returns_cli_error(self):
         missing = self.root / "missing"
