@@ -99,6 +99,33 @@ agent-flow records /path/to/records.sqlite
 Its JSON contains `record_counts` by kind and distinct journal `run_ids` in
 most-recent insertion order. `report` and `records` open databases read-only.
 
+Inspect recorded shadow scoring and optimizer evidence with:
+
+```bash
+agent-flow shadow-status /path/to/records.sqlite
+```
+
+The compact JSON contains `shadow_candidates`, each with a `declaration_id`,
+`declaration`, and recorded `evaluations` in insertion order. Each evaluation
+includes its `record_id`, `evaluation_id`, `result`, full `payload`,
+`matched_group_count` (the length of its recorded `matched_run_ids`), and
+`promotion_ready`, which is true when its recorded result is `promote`. A
+candidate's `promotion_ready` reflects its latest recorded evaluation; the
+top-level `promotion_ready` is true if any candidate is ready. A candidate
+without an evaluation is not ready.
+
+Optimizer evidence remains visible independently in `optimizer_comparisons`,
+which contains each `evaluation_id`, its `intent_id` and `intent`, and its
+recorded `before` and `after` sides when available. Each side includes a
+`record_id` and `payload`; missing intent or sides are null. Optimizer records
+that cannot be correlated appear in `uncorrelated_optimizer` with their
+`record_id` and `payload`. Optimizer evidence does not determine promotion
+readiness.
+
+The command opens the Records database in SQLite read-only mode. If the database
+is missing, it exits with status 2, reports an error on stderr, and does not
+create the database or its parent directories.
+
 Summarize run history from a Records database without changing it:
 
 ```bash
