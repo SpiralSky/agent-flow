@@ -156,7 +156,8 @@ def summarize_history(records_db):
                 sequence = item["sequence"]
                 if not isinstance(run_id, str) or type(sequence) is not int:
                     raise ValueError("invalid journal run_id or sequence")
-                run = runs.setdefault(run_id, {"sequence": -1, "attempts": set()})
+                run = runs.setdefault(run_id, {"sequence": -1, "attempts": set(),
+                                               "failure_reasons": set()})
                 state = item.get("state_after")
                 if state is not None and sequence > run["sequence"]:
                     status = state["status"]
@@ -174,8 +175,10 @@ def summarize_history(records_db):
                     reason = data.get("reason")
                     if isinstance(reason, str) and reason:
                         reasons[reason] += 1
+                        run["failure_reasons"].add(reason)
         summaries = [{"run_id": run_id, "status": run["status"],
-                      "unit_count": run["unit_count"], "attempt_count": len(run["attempts"])}
+                      "unit_count": run["unit_count"], "attempt_count": len(run["attempts"]),
+                      "failure_reasons": sorted(run["failure_reasons"])}
                      for run_id, run in runs.items()]
         counts = dict(Counter(run["status"] for run in summaries))
         return {"total_runs": len(summaries), "runs": summaries, "counts_by_status": counts,
