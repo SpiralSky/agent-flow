@@ -11,6 +11,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
+from .approvals import Approvals
 from .codex import CodexConfig, CodexProcesses, codex_planner
 from .harness import MEMORY_KIB, check_contracts, detect_write_conflicts, mem_available_kib
 from .manager import run_goal
@@ -96,6 +97,15 @@ def main(argv: list[str] | None = None) -> int:
     state.add_argument("state_path", type=Path)
     report = commands.add_parser("report", help="summarize a run")
     report.add_argument("run_dir", type=Path)
+    approvals = commands.add_parser("approvals", help="list approval requests")
+    approvals.add_argument("run_dir", type=Path)
+    approve = commands.add_parser("approve", help="respond to an approval request")
+    approve.add_argument("run_dir", type=Path)
+    approve.add_argument("request_id")
+    decision = approve.add_mutually_exclusive_group(required=True)
+    decision.add_argument("--allow", action="store_true")
+    decision.add_argument("--deny", action="store_true")
+    approve.add_argument("--actor", required=True)
     commands.add_parser("check-host", help="report live memory admission")
     run = commands.add_parser("run", help="plan, execute, and verify a goal with Codex")
     run.add_argument("--repo", required=True, type=Path)
@@ -139,6 +149,11 @@ def main(argv: list[str] | None = None) -> int:
             case "report":
                 print(json.dumps(summarize_run(args.run_dir), sort_keys=True, separators=(",", ":")))
                 return 0
+            case "approvals":
+                result = Approvals(args.run_dir / "approvals.sqlite").requests()
+            case "approve":
+                result = Approvals(args.run_dir / "approvals.sqlite").respond(
+                    args.request_id, allow=args.allow, actor=args.actor)
             case "check-host":
                 available = mem_available_kib()
                 result = {"available_kib": available, "resources": {
