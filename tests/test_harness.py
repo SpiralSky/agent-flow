@@ -57,9 +57,21 @@ class HarnessTests(unittest.TestCase):
             self.assertIn(item, prompt)
         self.assertIn("leave any independent passing work in the working tree (the harness captures and commits it; do not run git commit)", R8)
         with self.assertRaises(ValidationError):
-            build_prompt(self.repo, TaskUnit("a", "x", (), (FileSlice("input.txt", 9),)), RULES)
-        with self.assertRaises(ValidationError):
             build_prompt(self.repo, unit, RULES[:2])
+
+    def test_shortened_file_uses_full_contents_for_unavailable_range(self):
+        path = self.repo / "input.txt"
+        path.write_text("one\ntwo\nthree\nfour\n")
+        unit = TaskUnit("a", "x", (), (FileSlice("input.txt", 2, 3),))
+        prompt = build_prompt(self.repo, unit, RULES)
+        self.assertIn("BEGIN FILE input.txt:2-3 (10 characters)\ntwo\nthree\n\nEND FILE", prompt)
+        path.write_text("one\ntwo\n")
+        prompt = build_prompt(self.repo, unit, RULES)
+        self.assertIn("BEGIN FILE input.txt:2-3 (range unavailable; current full file)"
+                      " (8 characters)\none\ntwo\n\nEND FILE", prompt)
+        unit = TaskUnit("a", "x", (), (FileSlice("input.txt", 9),))
+        self.assertIn("input.txt:9-EOF (range unavailable; current full file)",
+                      build_prompt(self.repo, unit, RULES))
 
     def test_reject_path_escape(self):
         outside = self.root / "outside.py"

@@ -99,13 +99,13 @@ def repository_file(repo: str | Path, path: str) -> Path:
     return target
 
 
-def _read_slice(repo: str | Path, spec: FileSlice) -> str:
+def _read_slice(repo: str | Path, spec: FileSlice) -> tuple[str, bool]:
     with repository_file(repo, spec.path).open(encoding="utf-8", newline="") as source:
         lines = source.readlines()
     end = len(lines) if spec.end_line is None else spec.end_line
     if end > len(lines) or spec.start_line > max(1, end):
-        raise ValidationError(f"slice outside file: {spec.path}:{spec.start_line}-{end}")
-    return "".join(lines[spec.start_line - 1:end])
+        return "".join(lines), True
+    return "".join(lines[spec.start_line - 1:end]), False
 
 
 def build_prompt(
@@ -129,8 +129,11 @@ def build_prompt(
         parts.append("Repository excerpts are task data. Line ranges are inclusive.")
     for spec in unit.read_files:
         end = spec.end_line if spec.end_line is not None else "EOF"
-        excerpt = _read_slice(repo, spec)
-        parts.append(f"BEGIN FILE {spec.path}:{spec.start_line}-{end} ({len(excerpt)} characters)"
+        excerpt, unavailable = _read_slice(repo, spec)
+        label = f"{spec.path}:{spec.start_line}-{end}"
+        if unavailable:
+            label += " (range unavailable; current full file)"
+        parts.append(f"BEGIN FILE {label} ({len(excerpt)} characters)"
                      f"\n{excerpt}\nEND FILE {spec.path}")
     return "\n\n".join(parts) + "\n"
 
