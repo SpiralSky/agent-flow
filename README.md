@@ -30,7 +30,7 @@ python3 tests/run_tests.py  # Fast parallel test runner
 ```
 
 Commands emit JSON on stdout, except `diff`, which prints Git output, and
-`digest`, which prints plain text. Exit code 0 indicates a successful command,
+`digest` and `portfolio`, which print plain text by default. Exit code 0 indicates a successful command,
 1 indicates a non-passing run or contract failure, and 2 indicates invalid
 input or an operational error. Write overlaps are reported by
 `validate-manifest` for scheduling.
@@ -67,6 +67,33 @@ incomplete progress can have limited detail. A run without durable state reports
 `planning`. The optional records database is opened read-only and validated;
 its counts are not included in the digest. An explicit missing or invalid database
 is an error. A missing directory prints an error to stderr and exits with code 2.
+
+`agent-flow portfolio <experiments-dir> [--json] [--records-db PATH]` gives a
+read-only overview of an experiments directory:
+
+```bash
+agent-flow portfolio experiments
+agent-flow portfolio experiments --json
+agent-flow portfolio experiments --records-db /path/to/approvals.sqlite
+```
+
+It discovers immediate subdirectories containing `state.json` or
+`backlog_state.json`, counting each as one run or backlog; if both exist,
+`state.json` takes precedence. Total is the number discovered. `passed` counts
+status `passed`; `running` includes `pending` and `running`; `failed` includes
+`stopped`, `failed`, `blocked`, and `escalated`. Unknown statuses are errors.
+The default output lists the counts, pending approvals, and up to five recent
+active or failed items. These items are ordered by snapshot modification time,
+newest first, with directory name breaking ties; passed items are excluded.
+`--json` emits the same information as `total`, `passed`, `running`, `failed`,
+`pending_approvals`, and `recent_items`.
+
+By default, pending approvals are summed from each discovered directory's
+`approvals.sqlite` and, for backlogs, the databases in child run directories
+named by results or the current run ID. Database paths are deduplicated and
+missing databases contribute zero. `--records-db` instead uses only the supplied
+database for pending approvals, despite the option's name. Databases are read
+without modification.
 
 `diff RUN_DIR` shows a Git diff stat from the pinned base to the accepted integration commit; add `--patch` to show the patch. The command is read-only. Both `diff` and `apply` automatically recognize the alternate Git directory layout described below.
 

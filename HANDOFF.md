@@ -138,6 +138,27 @@ attempts, timings and failure reasons. These inspection commands are read-only;
 records defaults to `RUN_DIR/records.sqlite` for a run unless a shared database
 is supplied.
 
+`portfolio EXPERIMENTS_DIR [--json] [--records-db PATH]` reads immediate
+subdirectories with `state.json` or `backlog_state.json` (run state wins if both
+exist). Each directory counts once: `passed` is passed, `pending` and `running`
+are running, and `stopped`, `failed`, `blocked`, and `escalated` are failed;
+unknown statuses are errors. Total counts all discovered directories. The default
+plain-text output and `--json` include pending approvals and at most five active
+or failed items, ordered by snapshot modification time descending, then directory
+name ascending. Passed items are excluded. For example:
+
+```bash
+agent-flow portfolio experiments
+agent-flow portfolio experiments --json
+agent-flow portfolio experiments --records-db /path/to/approvals.sqlite
+```
+
+Without `--records-db`, approval counts come from `approvals.sqlite` in each
+discovered directory and in backlog child run directories named by results or
+the current run ID. Paths are deduplicated and missing databases count as zero.
+With the option, only the supplied database is used for pending approvals.
+Discovery and database reads do not modify artifacts.
+
 `batch SPEC [--max-parallel N] [--records-db PATH] [--auth-source PATH]
 [--codex-bin BIN]` runs a JSON list of independent items concurrently (CLI
 default N=2, minimum 1). Each item requires unique `run_id`, `repo`, `run_dir`,
