@@ -251,6 +251,34 @@ next goal. Both flags are boolean switches (`store_true`). Optional
 `--records-db PATH`, `--auth-source PATH`, and `--codex-bin STRING` are passed
 to the runs.
 
+An overseer can read `work_dir/backlog_state.json` to monitor `run_backlog()`.
+For `agent-flow backlog SPEC`, this is `SPEC.runs/backlog_state.json` beside
+the spec (for example, `backlog.json.runs/backlog_state.json`). For the
+standalone `python3 -m agent_flow.backlog` entry point, it is
+`<work-dir>/backlog_state.json`, under the directory supplied with
+`--work-dir`.
+
+Each snapshot is a complete JSON file written to a temporary file in the same
+directory and atomically replaced at the destination. The overseer can reread
+it as execution proceeds. `run_backlog()` publishes a `running` snapshot
+before each goal with `current_run_id` set to that goal's ID, and another
+afterward with `current_run_id` set to null. It then publishes a terminal
+snapshot with `current_run_id` null; an empty backlog gets only that terminal
+snapshot. A snapshot contains:
+
+- `schema_version`: `1`.
+- `status`: `running` during execution, then `passed` if no goal failed or
+  `stopped` if any goal failed, including when execution continued after a failure.
+- `current_run_id`: the goal being processed, or null between goals and at completion.
+- `total`: the number of goals; `passed`, `skipped`, and `failed` count results
+  with statuses `passed`, `skipped_passed`, and `failed`, respectively.
+- `results`: one entry per goal in input order, containing `run_id`, `status`,
+  `applied`, and `error`. Status starts as `not_run`, becomes `skipped_passed`
+  for a previously passed run, `passed` on success, or `failed` on error.
+  `applied` is true only after a successful auto-apply; `error` is null unless
+  the goal failed, when it contains the error text. Goals left unprocessed after
+  a stop remain `not_run`.
+
 For example, `backlog.json` can contain:
 
 ```json
