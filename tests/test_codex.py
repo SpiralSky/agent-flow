@@ -138,6 +138,33 @@ class CodexTests(unittest.TestCase):
         self.assertIn("JSON object mapping 3–5 string keys to string values, never a list", prompt)
         self.assertIn("only 3–4 keys from complexity, coupling, test_weight, and domain", prompt)
 
+    def test_planner_prompt_inventory_and_guidance(self):
+        decision = Decision(DecisionPolicy("balanced"), (), ())
+        prompt = _planner_prompt(self.goal, decision, repo_files=(("a.py", 2),))
+        self.assertIn("Repository files:\na.py (2 lines)", prompt)
+        self.assertIn("identify existing code and tests", prompt)
+        self.assertIn("each file to at most one unit", prompt)
+        self.assertIn("explicit dependencies when work must be ordered", prompt)
+        self.assertNotIn("Repository files:", _planner_prompt(self.goal, decision))
+
+    def test_planner_inventory_sorted_capped_and_from_head(self):
+        files = {f"dir/{i:03}.txt": "one\ntwo\n" for i in range(205)}
+        files["empty"] = ""
+        repo = create_repo(self.root, "inventory", files)
+        (repo / "link").symlink_to("dir/000.txt")
+        git(repo, "add", "link")
+        git(repo, "commit", "-m", "Add symlink")
+        (repo / "dir/000.txt").write_text("changed\n")
+        (repo / "uncommitted").write_text("new\n")
+        valid = PlanManifest(self.goal, (TaskUnit("edit", "Edit", ("file.py",)),), RULES)
+        output = json.dumps({"type": "item.completed", "item": {
+            "type": "agent_message", "text": valid.to_json()}}).encode()
+        with patch("agent_flow.codex._planner_output", return_value=output) as call:
+            codex_planner(self.config, repo=repo)(self.goal, decision=Decision(
+                DecisionPolicy("balanced"), (), ()))
+        inventory = call.call_args.args[3].split("\nRepository files:\n", 1)[1].split("\n\n", 1)[0].splitlines()
+        self.assertEqual(inventory, [f"dir/{i:03}.txt (2 lines)" for i in range(200)])
+
     def test_planner_retries_schema_error_with_feedback_and_combines_usage(self):
         usage_path = self.root / "usage.json"
         invalid = {"goal": self.goal.to_dict(), "units": [], "active_rules": list(RULES)}
