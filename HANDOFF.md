@@ -1,7 +1,8 @@
-# Session 4 handoff
+# Agent-flow handoff
 
-Session 4 adds a standalone run command and repository inspection to the
-Codex adapters at `3d1d475`. [DESIGN.md](DESIGN.md) remains the specification.
+This handoff reflects the CLI and implementation at `6843cfe`.
+[DESIGN.md](DESIGN.md) remains the specification; [README.md](README.md)
+contains additional examples.
 
 ## Run and resume
 
@@ -11,12 +12,26 @@ agent-flow run --repo /path/to/repo --run-dir /path/to/private/run \
   --verify-cmd 'python3 -m unittest discover -s tests' --auth-source /path/to/auth.json
 ```
 
-Use `--acceptance` once per criterion. Reuse the same arguments to resume,
-including `--run-id` if supplied. The default ID is derived from the repository,
+Use `--acceptance` once per criterion. The default ID is derived from the repository,
 run directory, and goal inputs. `--model` and `--effort` set worker profiles.
 `--planner-model` and `--planner-effort` control planning. `--manifest` skips
 planning when the objective, criteria, and tradeoff match the frozen plan.
 The verifier's combined stdout and stderr become evidence in the run journal.
+The tradeoff defaults to `balanced`, the planner profile to `gpt-6.2-sol / low`,
+and the positive finite `--tool-timeout` to 180 seconds. Repeat `--env KEY=VAL`
+to supply worker and verifier environment overrides; the last value for a key wins.
+An executable Codex binary is required; `--codex-bin` selects it and
+`--auth-source` selects a readable auth file or directory containing `auth.json`.
+
+Resume with `agent-flow resume /path/to/private/run`. It reads the frozen
+`manifest.json` and `run_config.json`, including the original repository, run
+ID and environment overrides, and does not plan again. The config stores the
+auth source path, not credential contents. Resume accepts overrides for
+`--verify-cmd`, `--tool-timeout`, `--codex-bin`, `--auth-source`,
+`--records-db`, `--model`, `--effort`, `--planner-model`, and
+`--planner-effort`. Keep the saved plan and repository consistent. Run and
+resume print a JSON summary and return 0 for passed, 1 for other run statuses,
+and 2 for invalid input or operational errors.
 
 Use `agent_flow.manager.run_goal()` on Linux with Python 3.11+ and local Git
 support for `merge-tree --write-tree`. No Python dependencies are required.
@@ -85,27 +100,105 @@ the journal and Records.
   `manager.py` implements goal intake, plan selection, execution, and final
   acceptance through the public Python API.
 
+## CLI operations
+
+All commands below refer to the unified `agent-flow` parser; from a source
+checkout use `PYTHONPATH=src python3 -m agent_flow`. Output is JSON except
+`diff`, which emits Git output. `validate-manifest PATH` validates a plan and
+reports write conflicts; `check-contracts REPO MANIFEST` checks Python syntax
+and declared symbols and exits 1 on failures. `inspect-state STATE_PATH` reads
+the latest durable state. `check-host` reports live available memory and the
+light and heavy admission thresholds.
+
+`diff RUN_DIR [--patch]` reads the accepted integration ref against the pinned
+base, showing a stat by default. `apply RUN_DIR [--repo TARGET] [--dry-run]`
+fast-forwards a clean target to a passed run's accepted commit; the target
+defaults to the saved repository. It refuses a dirty, non-passed or
+non-fast-forward case, and reports an already applied commit. Dry run previews
+without modifying the target.
+
+`report RUN_DIR [--records-db PATH]` reports durable state, worker usage,
+record counts and available timing and planner usage. `status RUN_DIR
+[--records-db PATH]` reports run status, unit counts, combined token totals
+and pending approvals; absent durable state reports `planning`. `records DB`
+returns counts and journal run IDs; `history DB` summarizes run statuses,
+attempts, timings and failure reasons. These inspection commands are read-only;
+records defaults to `RUN_DIR/records.sqlite` for a run unless a shared database
+is supplied.
+
+`batch SPEC [--max-parallel N] [--records-db PATH] [--auth-source PATH]
+[--codex-bin BIN]` runs a JSON list of independent items concurrently (CLI
+default N=2, minimum 1). Each item requires unique `run_id`, `repo`, `run_dir`,
+`goal_file`, a nonempty `acceptance` list, and `verify_cmd`; relative paths
+resolve against the spec directory. Optional profiles and `tradeoff` are
+forwarded. It exits 1 if any item fails, 2 on invalid input.
+
+`backlog SPEC [--repo PATH] [--work-dir PATH] [--auto-apply]
+[--continue-on-failure] [--records-db PATH] [--auth-source PATH]
+[--codex-bin BIN] [--notify-queue PATH]` executes a JSON list sequentially.
+Each item supplies unique `run_id`, `goal`, `acceptance`, and `verify_cmd`, and
+may supply profiles, `tradeoff`, and an `env` string mapping. The repository
+defaults to the current directory, and the work directory to `SPEC.runs` beside
+the spec. Passed runs are skipped; failures stop execution unless continued.
+Auto-apply fast-forwards each newly passed run before the next goal. The command
+returns 1 if any goal fails, 2 on invalid input. Standalone batch and backlog
+modules also exist, with different argument conventions.
+
+Backlog progress is atomically replaced at `WORK_DIR/backlog_state.json`; each
+run is under `WORK_DIR/RUN_ID`. The snapshot has `schema_version` 1, `status`
+(`running`, then `passed` or `stopped`), `current_run_id`, `total`, `passed`,
+`skipped`, `failed`, and ordered `results` with `run_id`, `status`, `applied`,
+and `error`. Results start `not_run` and become `passed`, `skipped_passed`, or
+`failed`; unprocessed goals remain `not_run`. The current ID is set before a
+goal and null between goals and at completion. `status WORK_DIR` returns this
+snapshot only when `state.json` is absent; run state takes precedence when
+both exist. If neither exists it follows ordinary run status.
+
+`approvals RUN_DIR` lists pending requests from `approvals.sqlite`; an existing
+run without that database returns an empty list without creating it. Respond
+with `approve RUN_DIR REQUEST_ID --allow --actor NAME` or `--deny` instead of
+`--allow`, then resume. `notify RUN_DIR --queue-file PATH` exports pending
+requests to a local Markdown queue with response commands, preserving existing
+content. It reports pending, exported and skipped counts and deduplicates exact
+complete approval IDs already represented by queue entries; a lock serializes
+cooperating exporters. `backlog --notify-queue PATH` exports after each executed
+goal, including failures. This is a file export, not external delivery.
+
+## ETA calibration
+
+`calibrate DB` reads journal records without changing the database and reports
+sample count, mean absolute error, median elapsed/estimate ratio and scaled mean
+absolute error overall, by model/effort, and by repository/model/effort. It pairs
+a positive finite raw launch ETA (falling back to the recorded ETA for older
+records) and model/effort with the first valid nonnegative elapsed duration for
+the same run, unit and attempt. Empty groups have null metrics. The repository
+key is the lexically smallest root commit of the repository's HEAD history.
+
+Managed runs use the selected Records database for calibration. For a matching
+repository, model and effort, at least five samples and a positive finite median
+ratio yield a multiplier clamped to 0.25–2.0; otherwise it is 1.0. Missing or
+unreadable calibration data falls back to 1.0. At launch the runner applies a
+non-unit multiplier to the raw ETA with a 30-second minimum, then computes the
+deadline from the policy. Launch records retain the raw ETA, multiplier,
+adjusted ETA and repository key; `report` exposes per-unit timing. A shared
+`--records-db` makes history across runs available. Python callers can supply
+`eta_scale` (or the legacy `eta_calibrator`) or disable scaling with
+`eta_scale=None`. The `calibrate` command itself only reports metrics.
+
 ## Verification
 
-The Session 1 baseline passed 25 tests in 0.552 seconds. The requested
-`PYTHONPATH=src python3 -m unittest discover -s tests -v` passed all 44 tests
-in 20.033 seconds on Python 3.14.9. The same suite passed all 44 tests in
-18.368 seconds on Python 3.11.15.
-The cross-repo test creates two disposable repositories and uses scripted
-local workers. It verifies dependency and overlap ordering, launch and merge
-evidence, merge recovery, an R8 hold across restart, deterministic
-candidate selection, isolated worker configuration, and caller checkout
-integrity. It uses no credentials or network calls.
+Run `python3 tests/run_tests.py` from the repository root. It discovers sorted
+`tests/test_*.py` module names, launches each in a separate `python -m unittest`
+process from the repository root with tests and src added to `PYTHONPATH`, and
+runs them concurrently through a default-sized thread pool. As modules finish,
+it prints PASS or FAIL and duration; failed modules include captured stdout and
+stderr. It then prints module totals and wall time, returning 1 if any module
+failed and 0 otherwise. This is a module count, not a test count.
 
-Session 3 exercises the Codex adapter offline with a fake CLI, including
-home isolation, commit integration, tool timeout, R8 signals, usage
-capture, and planner validation. The verified bundle at
-`.agent-flow/session-3-codex-adapter.bundle` carries the Session 3 commit on
-`main` and its v1 ancestry.
-
-Session 4 exercises committed-tree inspection with a dirty caller checkout,
-shell verification success and failure, and Java integration from a frozen
-manifest. Its verified bundle is `.agent-flow/session-4-planner-cli.bundle`.
+On 2026-12-09, `python3 tests/run_tests.py` passed 16 modules, with 0
+failed, in 19.24 seconds. The existing tests include offline fake-Codex CLI runs, resume and apply,
+backlog progress and notification exports, calibration and managed launches,
+and cross-repository scheduling and recovery. See `tests/` for their scope.
 
 ## Remaining gaps against DESIGN.md
 
@@ -119,5 +212,5 @@ manifest. Its verified bundle is `.agent-flow/session-4-planner-cli.bundle`.
   restrictions depend on launcher permissions. The watchdog stops reported
   R8 boundaries and process groups.
 - Optimizer cadence is evaluated on manager invocation. Shadow promotion
-  has no automatic effect on worker selection. Real workload data is still
-  needed to calibrate the Day-1 priors and qualify predictors.
+  has no automatic effect on worker selection. Per-repository ETA scaling uses observed records, but real workload data is still
+  needed to validate the Day-1 priors and qualify broader predictors.
