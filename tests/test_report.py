@@ -164,6 +164,33 @@ class ReportTests(unittest.TestCase):
                                     {"reason": "other", "count": 1}],
         })
 
+    def test_history_collects_blocked_reasons_and_ignores_invalid_reasons(self):
+        state = self.initial
+        for event, reason in (
+            ("worker_failure", "shared"),
+            ("r8_contract_blocked", "shared"),
+            ("r8_contract_blocked", "zeta"),
+            ("integration_blocked", "alpha"),
+            ("integration_blocked", "shared"),
+            ("r8_contract_blocked", False),
+            ("integration_blocked", 42),
+        ):
+            state = self.store.record(state, event, data={"reason": reason})
+        state = self.store.record(state, "integration_blocked", data={})
+        database = self.root / "blocked.sqlite"
+        records = Records(database)
+        records.ingest_journal(self.store)
+        records.add("journal", "empty-reason", {"run_id": "run", "sequence": 999,
+                    "event": "worker_failure", "data": {"reason": ""}})
+
+        history = summarize_history(database)
+        self.assertEqual(history["runs"][0]["failure_reasons"], ["alpha", "shared", "zeta"])
+        self.assertEqual(history["top_failure_reasons"], [
+            {"reason": "shared", "count": 3},
+            {"reason": "alpha", "count": 1},
+            {"reason": "zeta", "count": 1},
+        ])
+
     def test_timing_uses_initial_estimates_and_each_attempt_once(self):
         state = self.initial
         for event, unit, data in (

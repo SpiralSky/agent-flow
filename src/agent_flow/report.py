@@ -255,7 +255,7 @@ def summarize_history(records_db):
                     if not isinstance(attempt, str):
                         raise ValueError("journal attempt_id must be a string")
                     run["attempts"].add(attempt)
-                if item["event"] == "worker_failure":
+                if item["event"] in {"worker_failure", "r8_contract_blocked", "integration_blocked"}:
                     reason = data.get("reason")
                     if isinstance(reason, str) and reason:
                         reasons[reason] += 1
