@@ -66,6 +66,7 @@ def supervise(directory, child, log, started, limits):
     last = started
     tools = {}
     remainder = b""
+    pending = ""
     with selectors.DefaultSelector() as selector:
         selector.register(child.stdout, selectors.EVENT_READ)
         while True:
@@ -97,10 +98,22 @@ def supervise(directory, child, log, started, limits):
                 last = time.monotonic()
                 content = line.decode("utf-8", errors="replace").strip()
                 log.write(json.dumps([last, content]) + "\n")
-                try:
-                    event = json.loads(content)
-                except ValueError:
+                multiline = bool(pending)
+                if pending:
+                    pending += "\n" + content
+                elif content.startswith("{"):
+                    pending = content
+                else:
                     continue
+                try:
+                    event = json.loads(pending)
+                except ValueError:
+                    if len(pending) > 65536:
+                        pending = ""
+                    continue
+                pending = ""
+                if multiline:
+                    log.write(json.dumps([last, json.dumps(event)]) + "\n")
                 if not isinstance(event, dict):
                     continue
                 track_tool(tools, last, event)
@@ -116,9 +129,15 @@ def main():
     limits = json.loads((directory / "timeouts.json").read_text(encoding="utf-8"))
     started = time.monotonic()
     pid = os.getpid()
-    atomic_json(directory / "process.json",
-                {"pid": pid, "identity": identity(pid)[:2], "started": started})
-    os.close(inherited_lock)
+    process_identity = identity(pid)
+    if process_identity is None:
+        os.close(inherited_lock)
+        return
+    try:
+        atomic_json(directory / "process.json",
+                    {"pid": pid, "identity": process_identity[:2], "started": started})
+    finally:
+        os.close(inherited_lock)
     try:
         with ((directory / "prompt.txt").open("rb") as prompt,
               (directory / "worker.log").open("a", encoding="utf-8", buffering=1) as log):

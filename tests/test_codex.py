@@ -195,7 +195,7 @@ class CodexTests(unittest.TestCase):
         self.assertIn("manifest requires at least one unit", call.call_args_list[1].args[3])
         self.assertEqual(json.loads(usage_path.read_text()), {k: 2 * v for k, v in USAGE.items()})
 
-    def test_planner_retries_only_schema_validation(self):
+    def test_planner_retries_manifest_validation(self):
         decision = Decision(DecisionPolicy("balanced"), (), ())
         invalid = json.dumps({"goal": self.goal.to_dict(), "units": [], "active_rules": list(RULES)})
         def output(message):
@@ -210,7 +210,73 @@ class CodexTests(unittest.TestCase):
                     "agent_flow.codex._planner_output", return_value=output(malformed)) as call:
                 with self.assertRaises(ValidationError):
                     codex_planner(self.config)(self.goal, decision)
-                self.assertEqual(call.call_count, 1)
+                self.assertEqual(call.call_count, 2)
+
+    def test_planner_fenced_manifest_and_goal_retry(self):
+        decision = Decision(DecisionPolicy("balanced"), (), ())
+        valid = PlanManifest(self.goal, (TaskUnit("edit", "Edit", ("file.py",)),), RULES).to_dict()
+        wrong = dict(valid, goal=Goal("other", "Changed", ("criterion",)).to_dict())
+        def output(value):
+            return (json.dumps({"type": "turn.completed", "usage": USAGE}) + "\n" +
+                    json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": value}})).encode()
+        usage_path = self.root / "retry-usage.json"
+        with patch("agent_flow.codex._planner_output", side_effect=[output(json.dumps(wrong)), output("```json\n" + json.dumps(valid) + "\n```")]) as call:
+            result = codex_planner(self.config, usage_path=usage_path)(self.goal, decision)
+        self.assertEqual(result.to_dict(), valid)
+        self.assertIn("changed the intake goal", call.call_args_list[1].args[3])
+        self.assertEqual(json.loads(usage_path.read_text()), {k: 2 * v for k, v in USAGE.items()})
+        with patch("agent_flow.codex._planner_output", return_value=output(json.dumps(wrong))) as call:
+            with self.assertRaisesRegex(ValidationError, "changed the intake goal"):
+                codex_planner(self.config)(self.goal, decision)
+            self.assertEqual(call.call_count, 2)
+
+    def test_bridge_normalizes_multiline_and_fenced_signals(self):
+        from agent_flow._codex_bridge import _normalize
+        for report in ({"event": "boundary", "scope": "external", "reason": "approval"},
+                       {"event": "plan_deviation", "reason": "workaround"}):
+            for text in (json.dumps(report, indent=2), "```json\n" + json.dumps(report, indent=2) + "\n```"):
+                event = {"type": "item.completed", "item": {"type": "agent_message", "text": text}}
+                self.assertEqual(list(_normalize(event, self.root)), [report])
+
+    def test_worker_logs_multiline_fenced_signal(self):
+        import io
+        from agent_flow import _worker
+        report = {"event": "plan_deviation", "reason": "workaround"}
+        payload = ("```json\n" + json.dumps(report, indent=2) + "\n```\n").encode()
+        class Selector:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def register(self, *args): pass
+            def get_map(self): return True
+            def select(self, timeout): return [True]
+        class Stream:
+            def fileno(self): return 42
+        class Child:
+            stdout = Stream()
+        class Done(Exception): pass
+        log = io.StringIO()
+        with patch.object(_worker.selectors, "DefaultSelector", Selector), \
+             patch.object(_worker.os, "read", side_effect=[payload, Done]), \
+             patch.object(_worker.time, "monotonic", return_value=1):
+            with self.assertRaises(Done):
+                _worker.supervise(self.root, Child(), log, 1, {"eta": 10, "heartbeat": 10, "tool": 10})
+        events = [json.loads(content) for _, content in map(json.loads, log.getvalue().splitlines())
+                  if content.startswith('{') and content.endswith('}')]
+        self.assertEqual(events, [report])
+
+    def test_missing_process_identity_releases_lock_without_child(self):
+        from agent_flow import _worker
+        (self.root / "timeouts.json").write_text('{}')
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        with patch.object(sys, "argv", ["worker", str(self.root), str(write_fd), "unused"]), \
+             patch.object(_worker, "identity", return_value=None), \
+             patch.object(_worker.subprocess, "Popen") as child:
+            _worker.main()
+        child.assert_not_called()
+        self.assertFalse((self.root / "process.json").exists())
+        with self.assertRaises(OSError):
+            os.fstat(write_fd)
 
     def run_worker(self, objective, *, config=None, tool_seconds=2,
                    model="worker-model", effort="medium", extra_env=None):

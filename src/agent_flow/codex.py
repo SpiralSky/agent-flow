@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -205,18 +206,20 @@ def codex_planner(config: CodexConfig, *, repo: str | Path | None = None,
                             final = item.get("text")
                     if not isinstance(final, str):
                         raise ValidationError("Codex planner produced no final message")
-                    data = load_json(final)
                 except (ValueError, RecursionError) as exc:
                     raise ValidationError(f"invalid Codex planner output: {exc}") from exc
                 try:
+                    normalized = final.strip()
+                    fenced = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", normalized, re.DOTALL | re.IGNORECASE)
+                    data = load_json(fenced.group(1) if fenced else normalized)
                     manifest = PlanManifest.from_dict(data)
-                except ValidationError as exc:
+                    if manifest.goal != goal:
+                        raise ValidationError("Codex planner changed the intake goal")
+                except (ValueError, RecursionError) as exc:
                     if attempt:
                         raise ValidationError(f"invalid Codex planner output: {exc}") from exc
                     prompt += f"\n\nThe previous manifest failed validation: {exc}\nReturn a corrected manifest."
                     continue
-                if manifest.goal != goal:
-                    raise ValidationError("Codex planner changed the intake goal")
                 if usage_path is not None:
                     atomic_json(Path(usage_path), totals)
                 return manifest

@@ -46,9 +46,15 @@ def _normalize(event, directory):
         elif kind == "item.completed" and item_type == "agent_message":
             message = item.get("text")
             if isinstance(message, str):
-                for line in message.split("\n"):
-                    report = _object(line)
-                    if report.get("event") in _SIGNALS:
+                decoder = json.JSONDecoder()
+                for index, char in enumerate(message):
+                    if char != "{":
+                        continue
+                    try:
+                        report, _ = decoder.raw_decode(message, index)
+                    except (ValueError, RecursionError):
+                        continue
+                    if isinstance(report, dict) and report.get("event") in _SIGNALS:
                         yield report
     if kind == "turn.completed" and isinstance(usage := event.get("usage"), dict):
         tokens = {key: usage[key] for key in _USAGE_FIELDS
