@@ -38,6 +38,59 @@ class FakeProcesses:
 
 
 class RunnerTests(unittest.TestCase):
+    def test_snapshot_respects_ignores_and_checks_actual_changes(self):
+        repo = create_repo(self.root, "snapshot", {".gitignore": ".pytest_cache/\nbuild/\n.gradle/\n__pycache__/\n.env\n",
+                                                   "tracked": "old", "deleted": "old"})
+        adapter = LocalGit()
+        base = adapter.revision(repo)
+        for name in (".pytest_cache", "build", ".gradle", "__pycache__"):
+            (repo / name).mkdir()
+            (repo / name / "junk").write_text("ignored")
+        (repo / "tracked").write_text("new")
+        (repo / "deleted").unlink()
+        git(repo, "add", "-A")
+        candidate = adapter.snapshot(repo, base, ("tracked", "deleted"))
+        self.assertEqual(set(adapter.changes(repo, base, candidate)), {"tracked", "deleted"})
+        (repo / "unowned").write_text("bad")
+        with self.assertRaisesRegex(ValidationError, "unowned"):
+            adapter.snapshot(repo, base, ("tracked", "deleted"))
+        (repo / "unowned").unlink()
+        (repo / ".env").write_text("secret")
+        with self.assertRaisesRegex(ValidationError, "excluded"):
+            adapter.snapshot(repo, base, ("tracked", "deleted"))
+
+    def test_empty_worker_results_and_opt_in(self):
+        for name, paths, allow, status in (("reject", ("file.py",), False, "blocked"),
+                                           ("allow", ("file.py",), True, "passed"),
+                                           ("readonly", (), False, "passed")):
+            with self.subTest(name=name):
+                processes = FakeProcesses(lambda _, now: Observation(now, now, 0))
+                runner = self.runner((TaskUnit("a", "work", paths, allow_empty=allow),), processes,
+                                     limits=Limits(autofixes=0), path=name)
+                result = runner.run()
+                self.assertEqual(result.state.status, status)
+                if name == "reject":
+                    self.assertTrue(any("no changes" in (e.data.get("reason") or "")
+                                        for e in runner.store.events()))
+
+    def test_setup_once_per_run_with_poll_and_resume(self):
+        processes = FakeProcesses(lambda _, now: Observation(started=now, alive=True))
+        runner = self.runner((TaskUnit("a", "work", ()),), processes, path="poll")
+        def finish(seconds):
+            attempt = processes.attempts[0]
+            processes.observations[attempt.directory] = Observation(0, 0, 0)
+            processes.advance(seconds)
+        runner.sleep = finish
+        with patch.object(runner, "_setup", wraps=runner._setup) as setup, \
+             patch.object(runner.store, "resume", wraps=runner.store.resume) as resume:
+            self.assertEqual(runner.run().state.status, "passed")
+            self.assertEqual(setup.call_count, 1)
+            self.assertGreater(resume.call_count, 1)
+        resumed = self.runner((TaskUnit("a", "work", ()),), processes, path="poll")
+        with patch.object(resumed, "_setup", wraps=resumed._setup) as setup:
+            self.assertEqual(resumed.run().state.status, "passed")
+            self.assertEqual(setup.call_count, 1)
+
     def test_alternate_git_layout_end_to_end(self):
         for empty in (False, True):
             with self.subTest(empty=empty):
@@ -238,8 +291,8 @@ class RunnerTests(unittest.TestCase):
             ("ties", (TaskUnit("a", "work", (), integration_wave=1),
                       TaskUnit("b", "work", (), integration_wave=1),
                       TaskUnit("c", "work", (), integration_wave=0)), False, ["c", "a", "b"]),
-            ("precedence", (TaskUnit("a", "work", ("file.py",), integration_wave=9),
-                            TaskUnit("b", "work", ("file.py",), integration_wave=0),
+            ("precedence", (TaskUnit("a", "work", ("file.py",), integration_wave=9, allow_empty=True),
+                            TaskUnit("b", "work", ("file.py",), integration_wave=0, allow_empty=True),
                             TaskUnit("c", "work", (), depends_on=("a",), integration_wave=0),
                             TaskUnit("d", "work", (), integration_wave=1)), False,
              ["d", "a", "b", "c"]),

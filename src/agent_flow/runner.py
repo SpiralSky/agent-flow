@@ -302,7 +302,13 @@ class LocalGit:
         with tempfile.TemporaryDirectory(dir=repo.parent, prefix="index-") as temp:
             env = {"GIT_INDEX_FILE": str(Path(temp) / "index")}
             self._git(repo, "read-tree", base, env=env)
-            self._git(repo, "add", "-Af", "--", ".", env=env)
+            ignored = self._git(repo, "ls-files", "--others", "--ignored", "--exclude-standard",
+                                "-z", env=env).stdout.split(b"\0")
+            for path in filter(None, ignored):
+                name = os.fsdecode(path)
+                if self._excluded(name):
+                    raise ValidationError(f"worker wrote an excluded path: {name}")
+            self._git(repo, "add", "-A", "--", ".", env=env)
             for name in excluded:
                 entry = self._git(repo, "ls-tree", "-z", base, "--", name).stdout
                 mode, _, blob = entry.split(b"\t", 1)[0].decode().split()
@@ -704,6 +710,8 @@ class Runner:
         checkout = self.directory / data["attempt_id"] / "checkout"
         try:
             candidate = self.git.snapshot(checkout, data["base"], unit.write_files)
+            if candidate == data["base"] and unit.write_files and not unit.allow_empty:
+                raise ValidationError("worker produced no changes for declared write_files")
             self.git.import_commit(self.integration, checkout, candidate)
             result = self._check(candidate, (unit,), behavioral=self.manifest.mode == "pick_best")
         except (GitError, OSError, ValueError) as exc:
@@ -1054,9 +1062,14 @@ class Runner:
 
     def run(self) -> RunResult:
         """Advance until final acceptance or until only user-held work remains."""
+        setup = False
         while True:
             with self._lock() as lock_fd:
-                self._setup()
+                if not setup:
+                    self._setup()
+                    setup = True
+                else:
+                    self.state = self.store.resume()
                 events = tuple(self.store.events())
                 outcome = self._step(lock_fd, events)
                 if outcome == "done":
