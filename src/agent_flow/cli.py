@@ -263,7 +263,7 @@ def main(argv: list[str] | None = None) -> int:
     history.add_argument("db_path", type=Path)
     calibrate = commands.add_parser("calibrate", help="calibrate ETA estimates")
     calibrate.add_argument("db_path", type=Path)
-    approvals = commands.add_parser("approvals", help="list approval requests")
+    approvals = commands.add_parser("approvals", help="list pending approval requests")
     approvals.add_argument("run_dir", type=Path)
     approve = commands.add_parser("approve", help="respond to an approval request")
     approve.add_argument("run_dir", type=Path)
@@ -348,7 +348,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(calibrate_eta(args.db_path), sort_keys=True, separators=(",", ":")))
                 return 0
             case "approvals":
-                result = Approvals(args.run_dir / "approvals.sqlite").requests()
+                if not args.run_dir.is_dir():
+                    raise ValueError(f"run directory does not exist: {args.run_dir}")
+                database = args.run_dir / "approvals.sqlite"
+                pending = Approvals(database).summarize_pending() if database.exists() else []
+                result = {"pending_count": len(pending), "pending": pending}
             case "approve":
                 result = Approvals(args.run_dir / "approvals.sqlite").respond(
                     args.request_id, allow=args.allow, actor=args.actor)

@@ -235,8 +235,8 @@ class CLITests(unittest.TestCase):
 
         listed = invoke("approvals", self.repo)
         self.assertEqual(listed.returncode, 0, listed.stderr)
-        self.assertEqual(json.loads(listed.stdout), list(approvals.requests()))
-        self.assertEqual({item["request_id"] for item in json.loads(listed.stdout)},
+        self.assertEqual(json.loads(listed.stdout), {"pending_count": 2, "pending": list(approvals.requests())})
+        self.assertEqual({item["request_id"] for item in json.loads(listed.stdout)["pending"]},
                          {"allow-request", "deny-request"})
         for request_id, flag, allow in (("allow-request", "--allow", True),
                                         ("deny-request", "--deny", False)):
@@ -250,6 +250,14 @@ class CLITests(unittest.TestCase):
                                   response["rule"]), (request_id, allow, "user", "R8"))
                 self.assertEqual(restarted.decide(request_id).action, "allow" if allow else "hold")
 
+        approvals.request("pending-request", **details)
+        before = (self.repo / "approvals.sqlite").read_bytes()
+        listed = invoke("approvals", self.repo)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(json.loads(listed.stdout), {
+            "pending_count": 1, "pending": [approvals.store.get(stable_id("request", "pending-request"))]})
+        self.assertEqual((self.repo / "approvals.sqlite").read_bytes(), before)
+
         for flags in (("--actor", "user"), ("--allow", "--deny", "--actor", "user"),
                       ("--allow",)):
             with self.subTest(flags=flags):
@@ -257,6 +265,25 @@ class CLITests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(result.stdout, "")
                 self.assertIn("error:", result.stderr)
+
+    def test_approvals_empty_and_missing_paths(self):
+        run = self.repo / "approval-run"
+        run.mkdir()
+        database = run / "approvals.sqlite"
+        for existing in (False, True):
+            with self.subTest(database_exists=existing):
+                if existing:
+                    Approvals(database)
+                result = self.cli("approvals", run)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"pending_count": 0, "pending": []})
+                self.assertEqual(database.exists(), existing)
+        for invalid in (self.repo / "missing-run", database):
+            with self.subTest(invalid=invalid):
+                result = self.cli("approvals", invalid)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("agent-flow:", result.stderr)
 
     def test_validate_manifest(self):
         result = self.cli("validate-manifest", self.manifest)
