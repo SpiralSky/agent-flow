@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from agent_flow.approvals import Approvals
 from agent_flow.cli import main
@@ -323,3 +325,33 @@ class CLITests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("must match the manifest", result.stderr)
         self.assertEqual(result.stdout, "")
+
+    def test_run_passes_tool_timeout_to_limits(self):
+        _, run_dir, args = self.run_command("Main.java", "class Main {}\n", "", frozen=True)
+        managed = SimpleNamespace(
+            run=SimpleNamespace(state=SimpleNamespace(status="passed", unit_statuses={}),
+                                commit="commit", integration_repo=run_dir),
+            decision_id="decision", record_ids=(),
+        )
+        for extra, expected in (([], 180), (["--tool-timeout", "0.25"], 0.25)):
+            with self.subTest(extra=extra), patch("agent_flow.cli.run_goal", return_value=managed) as run_goal:
+                result = self.cli(*args, "--verify-cmd", "true", *extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                run_goal.assert_called_once()
+                self.assertEqual(run_goal.call_args.kwargs["limits"].tool_seconds, expected)
+
+    def test_run_rejects_invalid_tool_timeout_before_dispatch(self):
+        _, _, args = self.run_command("Main.java", "class Main {}\n", "", frozen=True)
+        for value in ("invalid", "0", "-1", "nan", "inf", "-inf"):
+            with self.subTest(value=value), patch("agent_flow.cli._run") as dispatch:
+                stderr = io.StringIO()
+                stdout = io.StringIO()
+                with redirect_stdout(stdout), redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
+                    main([*args, "--verify-cmd", "true", f"--tool-timeout={value}"])
+                self.assertEqual(error.exception.code, 2)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertIn("usage:", stderr.getvalue())
+                self.assertIn("error:", stderr.getvalue())
+                self.assertIn("tool timeout must be a positive finite number", stderr.getvalue())
+                self.assertNotIn("Traceback", stderr.getvalue())
+                dispatch.assert_not_called()

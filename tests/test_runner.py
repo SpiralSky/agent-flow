@@ -30,6 +30,9 @@ class FakeProcesses:
 
 
 class RunnerTests(unittest.TestCase):
+    def test_default_tool_timeout(self):
+        self.assertEqual(Limits().tool_seconds, 180)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
