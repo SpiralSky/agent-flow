@@ -259,7 +259,8 @@ For example, `backlog.json` can contain:
     "run_id": "first",
     "goal": "Add a greeting helper",
     "acceptance": ["The greeting tests pass"],
-    "verify_cmd": "python3 -m unittest"
+    "verify_cmd": "python3 -m unittest",
+    "env": {"PYTHONPATH": "/path/to/project/src"}
   },
   {
     "run_id": "second",
@@ -272,11 +273,16 @@ For example, `backlog.json` can contain:
 
 ```bash
 cd /path/to/project
-agent-flow backlog backlog.json --auto-apply --continue-on-failure
+agent-flow backlog backlog.json --auto-apply --continue-on-failure \
+  --notify-queue /path/to/approvals.md
 ```
 
 Backlog items can also set `model`, `effort`, `planner_model`,
-`planner_effort`, and `tradeoff`. The command prints a JSON result to stdout
+`planner_effort`, and `tradeoff`. An optional `env` mapping accepts non-empty
+string keys and string values; each entry is forwarded to `agent-flow run` as
+`--env KEY=VAL`, preserving the value. With `--notify-queue PATH`, pending
+approvals are exported to the Markdown queue when a goal finishes or stops with
+pending approvals. The command prints a JSON result to stdout
 and exits 0 if all goals passed (including previously passed goals), 1
 otherwise, or 2 on validation error. The standalone module entry points
 `python3 -m agent_flow.batch` and `python3 -m agent_flow.backlog` remain
