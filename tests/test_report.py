@@ -1,15 +1,17 @@
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 from agent_flow.approvals import Approvals
-from agent_flow.report import run_status, summarize_history, summarize_run
+from agent_flow.report import calibrate_eta, run_status, summarize_history, summarize_run
 from agent_flow.records import Records
 from agent_flow.schema import RunState, ValidationError
 from agent_flow.state import StateStore
@@ -202,6 +204,72 @@ class ReportTests(unittest.TestCase):
             summarize_history(database)
         self.assertFalse(database.exists())
         self.assertFalse(database.parent.exists())
+
+    def test_calibrate_eta_groups_attempts_and_sequence(self):
+        database = self.root / "calibration.sqlite"
+        records = Records(database)
+        def add(run, sequence, event, unit, **data):
+            records.add("journal", (run, sequence), {"run_id": run, "sequence": sequence,
+                        "event": event, "unit_id": unit, "data": data})
+
+        # Insert out of order to ensure journal sequence determines the observation.
+        add("r1", 3, "candidate_ready", "u", attempt_id="a", elapsed_seconds=99)
+        add("r1", 1, "launch_intent", "u", attempt_id="a", eta_seconds=10, model="m", effort="low")
+        add("r1", 2, "capture_intent", "u", attempt_id="a", elapsed_seconds=20)
+        add("r1", 4, "launch_intent", "u", attempt_id="b", eta_seconds=20, model="m", effort="low")
+        add("r1", 5, "worker_failure", "u", attempt_id="b", elapsed_seconds=0)
+        add("r2", 1, "launch_intent", "u", attempt_id="a", eta_seconds=10, model="a", effort="high")
+        add("r2", 2, "capture_intent", "u", attempt_id="a", elapsed_seconds=10)
+        before = database.read_bytes()
+        self.assertEqual(calibrate_eta(database), {
+            "sample_count": 3, "mae_seconds": 10, "median_ratio": 1,
+            "scaled_mae_seconds": 10,
+            "groups": [
+                {"model": "a", "effort": "high", "sample_count": 1,
+                 "mae_seconds": 0, "median_ratio": 1, "scaled_mae_seconds": 0},
+                {"model": "m", "effort": "low", "sample_count": 2,
+                 "mae_seconds": 15, "median_ratio": 1, "scaled_mae_seconds": 15},
+            ]})
+        self.assertEqual(database.read_bytes(), before)
+        json.dumps(calibrate_eta(database), allow_nan=False)
+
+    def test_calibrate_eta_skips_invalid_and_incomplete_pairs(self):
+        database = self.root / "invalid.sqlite"
+        records = Records(database)
+        sequence = 0
+        def add(event, attempt, **data):
+            nonlocal sequence
+            sequence += 1
+            payload = {"run_id": "r", "sequence": sequence, "event": event,
+                       "unit_id": "u", "data": {"attempt_id": attempt, **data}}
+            with closing(sqlite3.connect(database)) as db, db:
+                db.execute("INSERT INTO history VALUES (?, ?, ?)",
+                           ("journal", str(sequence), json.dumps(payload)))
+        for attempt, eta, model, effort in (("zero", 0, "m", "e"),
+                ("negative", -1, "m", "e"), ("infinite", float("inf"), "m", "e"),
+                ("nan", float("nan"), "m", "e"), ("model", 1, "", "e"),
+                ("effort", 1, "m", "")):
+            add("launch_intent", attempt, eta_seconds=eta, model=model, effort=effort)
+            add("capture_intent", attempt, elapsed_seconds=1)
+        add("capture_intent", "orphan", elapsed_seconds=1)
+        add("launch_intent", "missing", eta_seconds=1, model="m", effort="e")
+        add("launch_intent", "valid", eta_seconds=4, model="m", effort="e")
+        for elapsed in (None, -1, float("nan"), float("inf"), True, 2, 8):
+            add("capture_intent", "valid", elapsed_seconds=elapsed)
+        self.assertEqual(calibrate_eta(database), {"sample_count": 1, "mae_seconds": 2,
+            "median_ratio": 0.5, "scaled_mae_seconds": 0,
+            "groups": [{"model": "m", "effort": "e", "sample_count": 1,
+                        "mae_seconds": 2, "median_ratio": 0.5, "scaled_mae_seconds": 0}]})
+
+    def test_calibrate_eta_empty_and_missing_database(self):
+        database = self.root / "empty.sqlite"
+        Records(database)
+        self.assertEqual(calibrate_eta(database), {"sample_count": 0, "mae_seconds": None,
+                         "median_ratio": None, "scaled_mae_seconds": None, "groups": []})
+        missing = self.root / "absent" / "records.sqlite"
+        with self.assertRaises(ValidationError):
+            calibrate_eta(missing)
+        self.assertFalse(missing.parent.exists())
 
     def test_missing_run_returns_cli_error(self):
         missing = self.root / "missing"

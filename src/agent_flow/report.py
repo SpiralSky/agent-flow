@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sqlite3
+import statistics
 import sys
 from contextlib import closing
 from collections import Counter
@@ -162,6 +164,64 @@ def summarize_records(db_path):
     except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
         raise ValidationError(f"{database}: {exc}") from exc
     return {"record_counts": counts, "run_ids": run_ids}
+
+
+def calibrate_eta(records_db):
+    """Compare launch estimates with the first valid duration for each attempt."""
+    database = Path(records_db).expanduser()
+    try:
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            events = [json.loads(payload) for (payload,) in db.execute(
+                "SELECT payload FROM history WHERE kind = 'journal'")]
+        for item in events:
+            if not isinstance(item["run_id"], str) or type(item["sequence"]) is not int:
+                raise ValueError("invalid journal run_id or sequence")
+            if not isinstance(item["event"], str) or not isinstance(item.get("data", {}), dict):
+                raise ValueError("invalid journal event or data")
+        events.sort(key=lambda item: (item["run_id"], item["sequence"]))
+        launches = {}
+        samples = {}
+
+        def valid_number(value, *, positive=False):
+            return (type(value) in (int, float) and math.isfinite(value)
+                    and (value > 0 if positive else value >= 0))
+
+        for item in events:
+            data = item.get("data", {})
+            unit, attempt = item.get("unit_id"), data.get("attempt_id")
+            if not isinstance(unit, str) or not unit or not isinstance(attempt, str) or not attempt:
+                continue
+            key = (item["run_id"], unit, attempt)
+            if item["event"] == "launch_intent":
+                eta, model, effort = data.get("eta_seconds"), data.get("model"), data.get("effort")
+                if (valid_number(eta, positive=True) and isinstance(model, str) and model
+                        and isinstance(effort, str) and effort):
+                    launches.setdefault(key, (eta, model, effort))
+            elapsed = data.get("elapsed_seconds")
+            if key in launches and key not in samples and valid_number(elapsed):
+                eta, model, effort = launches[key]
+                samples[key] = (eta, elapsed, model, effort)
+
+        def metrics(pairs):
+            if not pairs:
+                return {"sample_count": 0, "mae_seconds": None,
+                        "median_ratio": None, "scaled_mae_seconds": None}
+            ratio = statistics.median(elapsed / eta for eta, elapsed in pairs)
+            return {"sample_count": len(pairs),
+                    "mae_seconds": statistics.mean(abs(eta - elapsed) for eta, elapsed in pairs),
+                    "median_ratio": ratio,
+                    "scaled_mae_seconds": statistics.mean(
+                        abs(eta * ratio - elapsed) for eta, elapsed in pairs)}
+
+        grouped = {}
+        for eta, elapsed, model, effort in samples.values():
+            grouped.setdefault((model, effort), []).append((eta, elapsed))
+        overall = metrics([(eta, elapsed) for eta, elapsed, _, _ in samples.values()])
+        overall["groups"] = [{"model": model, "effort": effort, **metrics(pairs)}
+                             for (model, effort), pairs in sorted(grouped.items())]
+        return overall
+    except (sqlite3.Error, ValueError, KeyError, TypeError, OverflowError) as exc:
+        raise ValidationError(f"{database}: {exc}") from exc
 
 
 
