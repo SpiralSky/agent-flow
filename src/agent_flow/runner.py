@@ -50,6 +50,7 @@ class Attempt:
     deadline_seconds: float
     heartbeat_seconds: float
     tool_seconds: float
+    path_overridden: bool = False
 
     @property
     def checkout(self):
@@ -395,7 +396,8 @@ class Runner:
                  approvals: Approvals | None = None, limits=Limits(), meminfo="/proc/meminfo",
                  clock=time.monotonic, sleep=time.sleep, launcher_path=os.defpath,
                  run_context=None, verify_partial=None, worker_model=None, worker_effort=None,
-                 eta_calibrator=None, eta_scale=_ETA_SCALE_UNSET):
+                 eta_calibrator=None, eta_scale=_ETA_SCALE_UNSET,
+                 extra_env: dict[str, str] | None = None):
         self.repo = Path(repo).resolve(strict=True)
         self.directory = Path(run_dir).resolve()
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -422,6 +424,10 @@ class Runner:
         self.clock = clock
         self.sleep = sleep
         self.launcher_path = launcher_path
+        if extra_env is not None and (not isinstance(extra_env, dict) or any(
+                not isinstance(k, str) or not isinstance(v, str) for k, v in extra_env.items())):
+            raise ValidationError("extra_env must be a mapping of strings to strings")
+        self.extra_env = None if extra_env is None else dict(extra_env)
         self.worker_overrides = {key: value for key, value in
                                  (("model", worker_model), ("effort", worker_effort))
                                  if value is not None}
@@ -465,6 +471,10 @@ class Runner:
                          "manifest": self.manifest.to_dict(), "policy": self.policy.to_dict(),
                          "limits": vars(self.limits), "context": self.run_context,
                          "partial_verification": self.verify_partial is not None}
+        if saved is not None and self.extra_env is None:
+            self.extra_env = saved.get("extra_env")
+        if self.extra_env is not None:
+            identity_data["extra_env"] = self.extra_env
         if self.worker_overrides:
             identity_data["worker_overrides"] = self.worker_overrides
         if saved is None:
@@ -543,11 +553,15 @@ class Runner:
             atomic_json(prompt_path, prompt)
         self.git.exclude(checkout, data["base"])
         codex_home = build_codex_home(home)
-        environment = worker_environment(codex_home, launcher_path=self.launcher_path)
+        environment = dict(os.environ) if self.extra_env is not None else {}
+        environment.update(worker_environment(codex_home, launcher_path=self.launcher_path))
         environment.update({"PYTHONDONTWRITEBYTECODE": "1", "GIT_ALLOW_PROTOCOL": "file",
                             "GIT_TERMINAL_PROMPT": "0"})
+        if self.extra_env is not None:
+            environment.update(self.extra_env)
         return Attempt(data["attempt_id"], unit, directory, data["base"], prompt, environment,
-                       data["deadline_seconds"], self.limits.heartbeat_seconds, self.limits.tool_seconds)
+                       data["deadline_seconds"], self.limits.heartbeat_seconds, self.limits.tool_seconds,
+                       self.extra_env is not None and "PATH" in self.extra_env)
 
     def _launch_intent(self, unit, history, *, reason="", guidance=""):
         starts = [event for event in history if event.event == "launch_intent"]

@@ -72,7 +72,7 @@ class CodexProcesses(LocalProcesses):
         return [sys.executable, "-I", str(bridge), str(attempt.directory), *argv]
 
     def launch(self, attempt: Attempt, lock_fd: int) -> None:
-        if self.config.launcher_path is not None:
+        if self.config.launcher_path is not None and not attempt.path_overridden:
             attempt = replace(attempt, environment={**attempt.environment,
                                                     "PATH": self.config.launcher_path})
         super().launch(attempt, lock_fd)
