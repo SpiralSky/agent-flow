@@ -9,9 +9,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_flow.approvals import Approvals
-from agent_flow.report import run_status
+from agent_flow.report import run_status, summarize_history
 from agent_flow.records import Records
-from agent_flow.schema import RunState
+from agent_flow.schema import RunState, ValidationError
 from agent_flow.state import StateStore
 
 
@@ -130,6 +130,42 @@ class ReportTests(unittest.TestCase):
             "record_counts": {},
         })
         self.assertFalse(database.exists())
+
+    def test_history_summarizes_persisted_runs(self):
+        first = self.store.record(replace(self.initial, status="running"), "launch_intent",
+                                  data={"attempt_id": "a"})
+        first = self.store.record(first, "worker_failure", data={"reason": "timeout"})
+        first = self.store.record(first, "launch_intent", data={"attempt_id": "b"})
+        first = self.store.record(replace(first, status="failed"), "worker_failure",
+                                  data={"reason": "timeout"})
+        second_store = StateStore(self.root / "second" / "state.json")
+        second = second_store.initialize(RunState("second", "goal", {"only": "pending"}))
+        second = second_store.record(second, "launch_intent", data={"attempt_id": "c"})
+        second = second_store.record(replace(second, status="passed"), "worker_failure",
+                                     data={"reason": "other"})
+        database = self.root / "history.sqlite"
+        records = Records(database)
+        records.ingest_journal(self.store)
+        records.ingest_journal(second_store)
+        self.assertEqual(summarize_history(database), {
+            "total_runs": 2,
+            "runs": [
+                {"run_id": "second", "status": "passed", "unit_count": 1,
+                 "attempt_count": 1, "failure_reasons": ["other"]},
+                {"run_id": "run", "status": "failed", "unit_count": 2,
+                 "attempt_count": 2, "failure_reasons": ["timeout"]},
+            ],
+            "counts_by_status": {"passed": 1, "failed": 1},
+            "top_failure_reasons": [{"reason": "timeout", "count": 2},
+                                    {"reason": "other", "count": 1}],
+        })
+
+    def test_history_missing_database_stays_absent(self):
+        database = self.root / "missing" / "history.sqlite"
+        with self.assertRaises(ValidationError):
+            summarize_history(database)
+        self.assertFalse(database.exists())
+        self.assertFalse(database.parent.exists())
 
     def test_missing_run_returns_cli_error(self):
         missing = self.root / "missing"
