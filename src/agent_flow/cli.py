@@ -23,7 +23,7 @@ from .manager import run_goal
 from .notify import export_pending_approvals
 from .records import Records, stable_id
 from .report import calibrate_eta, format_digest, run_status, summarize_history, summarize_records, summarize_run, summarize_shadow
-from .runner import Limits, Verification
+from .runner import Limits, Verification, _alternate_git_dir, _dirty_status, _git_layout_args
 from .schema import Goal, PlanManifest, ValidationError, _identifier
 from .state import StateStore
 
@@ -161,7 +161,7 @@ def _diff(args):
 
     def git(*arguments):
         result = subprocess.run(
-            ["git", "-C", str(repo), *arguments], capture_output=True,
+            ["git", "-C", str(repo), *_git_layout_args(repo), *arguments], capture_output=True,
             text=True, encoding="utf-8", errors="replace", env=env)
         if result.returncode:
             raise ValueError(f"integration repository git {' '.join(arguments)}: "
@@ -212,7 +212,7 @@ def _apply(args):
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
 
     def git(path, *arguments, check=True):
-        result = subprocess.run(["git", "-C", str(path), *arguments], env=env,
+        result = subprocess.run(["git", "-C", str(path), *_git_layout_args(path), *arguments], env=env,
                                 capture_output=True, text=True, encoding="utf-8", errors="replace")
         if check and result.returncode:
             raise ValueError(f"git {' '.join(arguments)} in {path}: "
@@ -228,7 +228,9 @@ def _apply(args):
                    "refs/heads/agent-flow-accepted^{commit}").stdout.strip()
     if not repo.is_dir() or git(repo, "rev-parse", "--is-inside-work-tree").stdout.strip() != "true":
         raise ValueError(f"target is not a Git working tree: {repo}")
-    if git(repo, "-c", "core.fsmonitor=false", "status", "--porcelain").stdout:
+    status = git(repo, "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z",
+                 "--untracked-files=all").stdout
+    if _dirty_status(status.encode("utf-8"), repo):
         raise ValueError(f"target working tree is dirty: {repo}")
     before = git(repo, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
     if before != accepted and git(integration, "merge-base", "--is-ancestor", before, accepted,
@@ -236,7 +238,8 @@ def _apply(args):
         raise ValueError("target HEAD is not an ancestor of the accepted commit")
     already = before == accepted
     if not args.dry_run and not already:
-        git(repo, "fetch", "--no-tags", str(integration), "refs/heads/agent-flow-accepted")
+        git(repo, "fetch", "--no-tags", str(_alternate_git_dir(integration) or integration),
+            "refs/heads/agent-flow-accepted")
         fetched = git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}").stdout.strip()
         if fetched != accepted:
             raise ValueError("fetched commit differs from validated accepted commit")

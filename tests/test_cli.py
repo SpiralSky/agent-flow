@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -298,6 +299,14 @@ class CLITests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, expected)
                 self.assertEqual(result.stderr, "")
+        (repo / ".local").mkdir()
+        shutil.move(str(repo / ".git"), str(repo / ".local" / "git"))
+        for empty in (False, True):
+            if empty:
+                (repo / ".git").mkdir()
+            result = self.cli("diff", run, "--patch")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("+after", result.stdout)
         # The first applicable journal entry takes precedence over plan.json.
         (run / "plan.json").write_text(json.dumps({"base": "invalid"}))
         (run / "state.json.events.jsonl").write_text(

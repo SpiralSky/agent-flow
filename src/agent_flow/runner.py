@@ -191,6 +191,26 @@ class Git(Protocol):
     def update(self, repo: Path, before: str, after: str) -> None: ...
 
 
+def _alternate_git_dir(repo):
+    repo = Path(repo).resolve()
+    dotgit = repo / ".git"
+    alternate = repo / ".local" / "git"
+    if (not dotgit.exists() or (dotgit.is_dir() and not any(dotgit.iterdir()))) and alternate.is_dir():
+        return alternate
+    return None
+
+
+def _git_layout_args(repo):
+    alternate = _alternate_git_dir(repo)
+    return ["--git-dir", str(alternate), "--work-tree", str(Path(repo).resolve())] if alternate else []
+
+
+def _dirty_status(status, repo):
+    if not _alternate_git_dir(repo):
+        return bool(status)
+    return any(entry and not entry.startswith(b"?? .local/git/") for entry in status.split(b"\0"))
+
+
 class LocalGit:
     """Use standalone local clones and publish via a compare-and-swap ref."""
 
@@ -211,7 +231,7 @@ class LocalGit:
             process = subprocess.run(
                 ["git", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
                  "-c", "commit.gpgsign=false", "-c", "core.attributesFile=/dev/null",
-                 "-C", str(repo), *args], input=data, capture_output=True, env=child_env,
+                 "-C", str(repo), *_git_layout_args(repo), *args], input=data, capture_output=True, env=child_env,
                 timeout=self.timeout,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -235,22 +255,22 @@ class LocalGit:
         if Path(root).resolve() != repo:
             raise ValidationError("expected the root of a Git checkout")
         head = self.revision(repo, "HEAD^{commit}")
-        status = self._git(repo, "status", "--porcelain=v1", "--untracked-files=all").stdout
-        if status or self.revision(repo, "HEAD^{commit}") != head:
+        status = self._git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout
+        if _dirty_status(status, repo) or self.revision(repo, "HEAD^{commit}") != head:
             raise ValidationError("caller checkout must be clean and stable before pinning")
         return head
 
     def export_head(self, source: Path, target: Path) -> None:
         """Export the committed HEAD tree without using the source index."""
         self._git(target.parent, "clone", "--quiet", "--depth=1", "--single-branch",
-                  "--no-tags", "--template=", source.resolve().as_uri(), str(target))
+                  "--no-tags", "--template=", (_alternate_git_dir(source) or source).resolve().as_uri(), str(target))
         shutil.rmtree(target / ".git")
 
     def prepare(self, source, target, base):
         if target.exists():
             raise FileExistsError(target)
         self._git(target.parent, "clone", "--quiet", "--local", "--no-hardlinks", "--dissociate",
-                  "--no-checkout", "--template=", str(source), str(target))
+                  "--no-checkout", "--template=", str(_alternate_git_dir(source) or source), str(target))
         self._git(target, "remote", "remove", "origin")
         self._git(target, "checkout", "--quiet", "--detach", base)
 

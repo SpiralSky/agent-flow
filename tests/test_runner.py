@@ -1,11 +1,17 @@
 import os
+import json
+import shutil
 import tempfile
 from unittest.mock import patch
 import unittest
 from pathlib import Path
+from contextlib import redirect_stdout
+from io import StringIO
 
+from agent_flow.cli import main
 from agent_flow.runner import GitError, Limits, LocalGit, LocalProcesses, Observation, Runner, Verification
-from agent_flow.schema import ContractSpec, Goal, PlanManifest, TaskUnit
+from agent_flow.schema import ContractSpec, Goal, PlanManifest, RunState, TaskUnit, ValidationError
+from agent_flow.state import StateStore
 from test_smoke_cross_repo import RULES, SimulatedCrash, create_repo, git, worker
 
 
@@ -32,6 +38,45 @@ class FakeProcesses:
 
 
 class RunnerTests(unittest.TestCase):
+    def test_alternate_git_layout_end_to_end(self):
+        for empty in (False, True):
+            with self.subTest(empty=empty):
+                repo = create_repo(self.root, f"alternate-{empty}", {"file.txt": "base\n"})
+                (repo / ".local").mkdir()
+                shutil.move(str(repo / ".git"), str(repo / ".local" / "git"))
+                if empty:
+                    (repo / ".git").mkdir()
+                adapter = LocalGit()
+                base = adapter.pin(repo)
+                (repo / "untracked.txt").write_text("dirty")
+                with self.assertRaises(ValidationError):
+                    adapter.pin(repo)
+                (repo / "untracked.txt").unlink()
+                run = self.root / f"alternate-run-{empty}"
+                run.mkdir()
+                integration = run / "integration"
+                adapter.prepare(repo, integration, base)
+                exported = self.root / f"export-{empty}"
+                adapter.export_head(repo, exported)
+                self.assertEqual((exported / "file.txt").read_text(), "base\n")
+                self.assertFalse((exported / ".git").exists())
+                (integration / "file.txt").write_text("accepted\n")
+                git(integration, "commit", "-qam", "accepted")
+                git(integration, "branch", "agent-flow-accepted")
+                (integration / ".local").mkdir()
+                shutil.move(str(integration / ".git"), str(integration / ".local" / "git"))
+                if empty:
+                    (integration / ".git").mkdir()
+                StateStore(run / "state.json").initialize(RunState("run", "goal", {}, status="passed"))
+                (run / "run_config.json").write_text(json.dumps({"repo": str(repo)}))
+                (repo / "file.txt").write_text("dirty\n")
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(main(["apply", str(run)]), 2)
+                (repo / "file.txt").write_text("base\n")
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(main(["apply", str(run)]), 0)
+                self.assertEqual((repo / "file.txt").read_text(), "accepted\n")
+
     def test_default_tool_timeout(self):
         self.assertEqual(Limits().tool_seconds, 180)
 
