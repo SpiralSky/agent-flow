@@ -78,6 +78,28 @@ same flags. Use `--goal-file` to read the objective from a file. Pass
 and tradeoff matching the manifest. The JSON summary reports the status and
 the commit in the separate integration repository.
 
+`--tool-timeout SECONDS` sets the maximum time for a tool call; it must be a
+positive finite number and defaults to 180 seconds.
+
+To resume a saved run:
+
+```bash
+agent-flow resume /path/to/private/run
+```
+
+The run directory must contain the frozen `manifest.json` and
+`run_config.json` saved by `run`. The configuration stores the run settings,
+including the auth source path when supplied, but not credential contents.
+Resume uses these saved settings and manifest. You can override the auth source,
+verification command, or tool timeout, for example:
+
+```bash
+agent-flow resume /path/to/private/run --auth-source /path/to/auth.json \
+  --verify-cmd './gradlew test' --tool-timeout 300
+```
+
+Resume produces the same JSON summary and exit codes as `run`.
+
 For Python callers, pass the Codex adapters and your verifier to the entry
 point. Set `launcher_path` explicitly if the Codex executable or its
 dependencies are outside the runner's default PATH.
