@@ -69,6 +69,56 @@ class CLITests(unittest.TestCase):
             code = main(list(map(str, args)))
         return subprocess.CompletedProcess(args, code, stdout.getvalue(), stderr.getvalue())
 
+    def test_diff_stat_and_patch(self):
+        run = self.repo / "diff-run"
+        repo = run / "integration"
+        repo.mkdir(parents=True)
+        def git_cmd(*args):
+            return subprocess.run(["git", "-C", str(repo), *args], check=True,
+                                  capture_output=True, text=True).stdout
+        git_cmd("init", "-q")
+        git_cmd("config", "user.name", "Test")
+        git_cmd("config", "user.email", "test@example.com")
+        (repo / "example.txt").write_text("before\n")
+        git_cmd("add", "example.txt")
+        git_cmd("commit", "-qm", "base")
+        base = git_cmd("rev-parse", "HEAD").strip()
+        (repo / "example.txt").write_text("after\n")
+        git_cmd("commit", "-qam", "change")
+        git_cmd("branch", "agent-flow-accepted")
+        (run / "plan.json").write_text(json.dumps({"base": base}))
+        for flag in ((), ("--patch",)):
+            with self.subTest(flag=flag):
+                result = self.cli("diff", run, *flag)
+                expected = git_cmd("diff", *([] if flag else ["--stat"]),
+                                   f"{base}..agent-flow-accepted")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected)
+                self.assertEqual(result.stderr, "")
+        # The first applicable journal entry takes precedence over plan.json.
+        (run / "plan.json").write_text(json.dumps({"base": "invalid"}))
+        (run / "state.json.events.jsonl").write_text(
+            json.dumps({"event": "launch_intent", "data": {"base": base}}) + "\n")
+        self.assertEqual(self.cli("diff", run).returncode, 0)
+
+    def test_diff_missing_paths_and_ref(self):
+        run = self.repo / "missing-run"
+        result = self.cli("diff", run)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("run directory", result.stderr)
+        self.assertFalse(run.exists())
+        run.mkdir()
+        result = self.cli("diff", run)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("integration repository", result.stderr)
+        repo = run / "integration"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        result = self.cli("diff", run)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("agent-flow-accepted", result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_module_entry_point(self):
         env = {**os.environ, "PYTHONPATH": str(Path.cwd() / "src"), "TMPDIR": str(self.repo)}
         result = subprocess.run(

@@ -26,7 +26,7 @@ python3 -m unittest discover -s tests -v
 python3 tests/run_tests.py  # Fast parallel test runner
 ```
 
-Each command emits JSON on stdout. Exit code 0 indicates a successful command,
+Commands emit JSON on stdout, except `diff`, which prints Git output. Exit code 0 indicates a successful command,
 1 indicates a non-passing run or contract failure, and 2 indicates invalid
 input or an operational error. Write overlaps are reported by
 `validate-manifest` for scheduling.
@@ -43,6 +43,8 @@ state and usage still come from the selected run directory. When timing is
 available, `timing.estimated_seconds` sums the initial launch estimate for
 each unit, while `timing.elapsed_seconds` sums the first recorded duration for
 each unit attempt, including retries. Both are rounded to two decimal places.
+
+`diff RUN_DIR` shows a Git diff stat from the pinned base to the accepted integration commit; add `--patch` to show the patch. The command is read-only.
 
 `status` prints the current durable run status, counts of units by status, combined
 worker and planner token totals, and the number of pending approvals. A run

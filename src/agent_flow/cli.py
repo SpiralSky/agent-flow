@@ -136,6 +136,55 @@ def _resume(args):
     return _execute(args, repo, directory, settings["run_id"], manifest.goal, manifest)
 
 
+def _diff(args):
+    directory = args.run_dir.expanduser()
+    if not directory.is_dir():
+        raise ValueError(f"run directory does not exist: {directory}")
+    repo = directory / "integration"
+    if not repo.is_dir():
+        raise ValueError(f"integration repository does not exist: {repo}")
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+
+    def git(*arguments):
+        result = subprocess.run(
+            ["git", "-C", str(repo), *arguments], capture_output=True,
+            text=True, encoding="utf-8", errors="replace", env=env)
+        if result.returncode:
+            raise ValueError(f"integration repository git {' '.join(arguments)}: "
+                             f"{result.stderr.strip() or 'git command failed'}")
+        return result.stdout
+
+    root = git("rev-parse", "--show-toplevel").strip()
+    if Path(root).resolve() != repo.resolve():
+        raise ValueError(f"integration repository is not a Git checkout root: {repo}")
+    git("rev-parse", "--verify", "refs/heads/agent-flow-accepted^{commit}")
+    base = None
+    journal = directory / "state.json.events.jsonl"
+    if journal.is_file():
+        with journal.open(encoding="utf-8") as stream:
+            for line in stream:
+                if not line.endswith("\n"):
+                    break
+                event = json.loads(line)
+                data = event.get("data", {})
+                key = {"launch_intent": "base", "merge_intent": "before"}.get(event.get("event"))
+                if key and isinstance(data, dict) and isinstance(data.get(key), str) and data[key]:
+                    base = data[key]
+                    break
+    if base is None:
+        plan = directory / "plan.json"
+        if plan.is_file():
+            base = json.loads(plan.read_text(encoding="utf-8")).get("base")
+    if not isinstance(base, str) or not base:
+        raise ValueError(f"pinned base not found in run directory: {directory}")
+    # Resolve the revision before using it in a range, so it cannot be an option.
+    base = git("rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").strip()
+    options = [] if args.patch else ["--stat"]
+    print(git("-c", "core.fsmonitor=false", "diff", "--no-ext-diff", *options,
+              f"{base}..agent-flow-accepted"), end="")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="agent-flow", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -149,6 +198,9 @@ def main(argv: list[str] | None = None) -> int:
     report = commands.add_parser("report", help="summarize a run")
     report.add_argument("run_dir", type=Path)
     report.add_argument("--records-db", type=Path)
+    diff = commands.add_parser("diff", help="show accepted changes")
+    diff.add_argument("run_dir", type=Path)
+    diff.add_argument("--patch", action="store_true")
     status = commands.add_parser("status", help="show a run's current status")
     status.add_argument("run_dir", type=Path)
     status.add_argument("--records-db", type=Path)
@@ -226,6 +278,8 @@ def main(argv: list[str] | None = None) -> int:
             case "report":
                 print(json.dumps(summarize_run(args.run_dir, records_db=args.records_db), sort_keys=True, separators=(",", ":")))
                 return 0
+            case "diff":
+                return _diff(args)
             case "status":
                 print(json.dumps(run_status(args.run_dir, records_db=args.records_db), sort_keys=True, separators=(",", ":")))
                 return 0
