@@ -131,6 +131,12 @@ class CodexTests(unittest.TestCase):
             "Any documentation or test unit that verifies a newly added CLI command or "
             "symbol must list the implementing unit's ID in depends_on.", prompt)
 
+    def test_planner_prompt_requires_exact_goal_details_in_objectives(self):
+        prompt = _planner_prompt(self.goal, Decision(DecisionPolicy("balanced"), (), ()))
+        self.assertIn(
+            "Copy exact function signatures, field names, defaults, and numeric bounds verbatim from the goal into each unit's objective.",
+            prompt)
+
     def test_planner_prompt_describes_test_and_tag_ownership_rules(self):
         prompt = _planner_prompt(self.goal, Decision(DecisionPolicy("balanced"), (), ()))
         self.assertIn("Run targeted tests for edited modules", prompt)

@@ -90,7 +90,9 @@ def _planner_prompt(goal: Goal, decision: Decision, *, repo_files: tuple[tuple[s
         'Use schema_version 1 and mode "merge_all" for complementary work or "pick_best" '
         "for at least two independent candidates. Include goal, units, and 3 to 5 distinct "
         "active_rules. Each unit needs unit_id, objective, write_files (a list of exact "
-        "repository-relative file paths), and a positive eta_seconds estimate. Optional "
+        "repository-relative file paths), and a positive eta_seconds estimate. "
+        "Copy exact function signatures, field names, defaults, and numeric bounds verbatim from the goal into each unit's objective. "
+        "Optional "
         "unit fields are depends_on (unit IDs), read_files (objects with path and optional "
         "inclusive start_line and end_line), contracts (objects with Python path and "
         "optional provides list of symbols), model, effort (low, medium, high, xhigh), "
