@@ -110,6 +110,43 @@ class CLITests(unittest.TestCase):
         formatter.assert_called_once_with(run, records_db=database)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "digest\n", ""))
 
+    def test_portfolio_text_json_and_records_db(self):
+        root = self.repo / "experiments"
+        root.mkdir()
+        for name, status in (("passed-run", "passed"), ("failed-run", "failed")):
+            directory = root / name
+            directory.mkdir()
+            StateStore(directory / "state.json").initialize(RunState(name, "goal", {}, status=status))
+        backlog = root / "active-backlog"
+        backlog.mkdir()
+        (backlog / "backlog_state.json").write_text(json.dumps({"status": "running", "results": []}))
+        os.utime(root / "failed-run" / "state.json", ns=(1_000_000_000, 1_000_000_000))
+        os.utime(backlog / "backlog_state.json", ns=(2_000_000_000, 2_000_000_000))
+        (root / "unrelated").mkdir()
+        details = dict(scope="local", reason="consent", rule="R8", actor="worker")
+        Approvals(root / "failed-run" / "approvals.sqlite").request("local", **details)
+        shared = self.repo / "shared.sqlite"
+        approvals = Approvals(shared)
+        approvals.request("one", **details)
+        approvals.request("two", **details)
+
+        result = self.cli("portfolio", root)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(result.stdout, "Runs: 3 total, 1 passed, 1 running, 1 failed\n"
+                         "Pending approvals: 1\n"
+                         "Recent: active-backlog (backlog): running\n"
+                         "Recent: failed-run (run): failed\n")
+        result = self.cli("portfolio", root, "--json", "--records-db", shared)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(json.loads(result.stdout), {
+            "total": 3, "passed": 1, "running": 1, "failed": 1, "pending_approvals": 2,
+            "recent_items": [{"directory": "active-backlog", "kind": "backlog", "status": "running"},
+                             {"directory": "failed-run", "kind": "run", "status": "failed"}],
+        })
+        missing = self.cli("portfolio", root / "missing")
+        self.assertEqual(missing.returncode, 2)
+        self.assertTrue(missing.stderr.startswith("agent-flow: "))
+
     def apply_fixture(self, status="passed"):
         target = create_repo(self.repo, "apply-target", {"file.txt": "base\n"})
         run = self.repo / "apply-run"

@@ -22,7 +22,7 @@ from .harness import MEMORY_KIB, check_contracts, detect_write_conflicts, mem_av
 from .manager import run_goal
 from .notify import export_pending_approvals
 from .records import Records, stable_id
-from .report import calibrate_eta, format_digest, run_status, summarize_history, summarize_records, summarize_run, summarize_shadow
+from .report import calibrate_eta, format_digest, run_status, summarize_history, summarize_portfolio, summarize_records, summarize_run, summarize_shadow
 from .runner import Limits, Verification, _alternate_git_dir, _dirty_status, _git_layout_args
 from .schema import Goal, PlanManifest, ValidationError, _identifier
 from .state import StateStore
@@ -267,6 +267,10 @@ def main(argv: list[str] | None = None) -> int:
     digest = commands.add_parser("digest", help="print a plain-text run or backlog digest")
     digest.add_argument("run_dir", type=Path)
     digest.add_argument("--records-db", type=Path)
+    portfolio = commands.add_parser("portfolio", help="summarize an experiments directory")
+    portfolio.add_argument("experiments_dir", type=Path)
+    portfolio.add_argument("--records-db", type=Path)
+    portfolio.add_argument("--json", action="store_true")
     diff = commands.add_parser("diff", help="show accepted changes")
     diff.add_argument("run_dir", type=Path)
     diff.add_argument("--patch", action="store_true")
@@ -394,6 +398,17 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             case "digest":
                 print(format_digest(args.run_dir, records_db=args.records_db))
+                return 0
+            case "portfolio":
+                summary = summarize_portfolio(args.experiments_dir, records_db=args.records_db)
+                if args.json:
+                    print(json.dumps(summary, sort_keys=True, separators=(",", ":")))
+                else:
+                    print(f"Runs: {summary['total']} total, {summary['passed']} passed, "
+                          f"{summary['running']} running, {summary['failed']} failed")
+                    print(f"Pending approvals: {summary['pending_approvals']}")
+                    for item in summary["recent_items"]:
+                        print(f"Recent: {item['directory']} ({item['kind']}): {item['status']}")
                 return 0
             case "apply":
                 return _apply(args)
