@@ -23,6 +23,27 @@ def manifest():
 
 
 class SchemaTests(unittest.TestCase):
+    def test_unit_verify_cmd_wire_compatibility(self):
+        legacy = manifest().to_dict()
+        self.assertTrue(all("verify_cmd" not in unit for unit in legacy["units"]))
+        loaded = PlanManifest.from_dict(legacy)
+        self.assertIsNone(loaded.units[0].verify_cmd)
+        self.assertEqual(loaded.to_dict(), legacy)
+
+        legacy["units"][0]["verify_cmd"] = "python3 -m unittest"
+        loaded = PlanManifest.from_dict(legacy)
+        self.assertEqual(loaded.units[0].verify_cmd, "python3 -m unittest")
+        self.assertEqual(loaded.to_dict(), legacy)
+        self.assertEqual(PlanManifest.from_json(loaded.to_json()), loaded)
+        self.assertEqual(TaskUnit.from_json(loaded.units[0].to_json()), loaded.units[0])
+
+        for command in ("", "  \t", 1, True, [], {}):
+            legacy["units"][0]["verify_cmd"] = command
+            with self.subTest(command=command), self.assertRaises(ValidationError):
+                PlanManifest.from_dict(legacy)
+            with self.subTest(direct_command=command), self.assertRaises(ValidationError):
+                TaskUnit("unit", "objective", (), verify_cmd=command)
+
     def test_allow_empty_wire_compatibility(self):
         legacy = manifest().to_dict()
         self.assertNotIn("allow_empty", legacy["units"][0])
