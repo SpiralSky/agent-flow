@@ -34,7 +34,7 @@ assert Path(os.environ["XDG_CONFIG_HOME"]).parent == home
 if "ENV_OVERRIDE_TEST" in os.environ:
     assert os.environ["PATH"] == os.environ["ENV_OVERRIDE_TEST"]
     assert os.environ["PYTHONPATH"] == "/override/modules"
-    assert os.environ["HOST_TEST_SECRET"] == "private"
+    assert "HOST_TEST_SECRET" not in os.environ
 else:
     assert "HOST_TEST_SECRET" not in os.environ
 found = {path.name for path in home.iterdir()}
@@ -59,6 +59,8 @@ if args[args.index("--sandbox") + 1] == "read-only":
     goal = inputs["goal"]
     if goal["objective"] == "Inspect committed tree":
         assert {path.name for path in Path.cwd().iterdir()} == {"file.py", "build.gradle"}
+        assert "Repository files:\\nbuild.gradle (1 lines)\\nfile.py (1 lines)" in prompt
+        assert "synthetic-secret" not in prompt
         assert Path("file.py").read_text() == "VALUE = 0\\n"
         assert "plugins" in Path("build.gradle").read_text()
         assert "contracts only for Python files" in prompt
@@ -341,6 +343,9 @@ class CodexTests(unittest.TestCase):
     def test_planner_sees_only_committed_head_of_dirty_repo(self):
         repo = create_repo(self.root, "repo", {
             "file.py": "VALUE = 0\n", "build.gradle": "plugins { id 'java' }\n",
+            ".env": "synthetic-secret\n", ".aws/credentials": "synthetic-secret\n",
+            ".claude/settings.json": "synthetic-secret\n", ".codex/config.toml": "synthetic-secret\n",
+            "AGENTS.md": "synthetic-secret\n", "CLAUDE.md": "synthetic-secret\n",
         })
         (repo / "file.py").write_text("VALUE = 1\n")
         (repo / "staged.txt").write_text("staged\n")

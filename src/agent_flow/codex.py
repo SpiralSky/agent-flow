@@ -148,6 +148,21 @@ def codex_planner(config: CodexConfig, *, repo: str | Path | None = None,
                 checkout.mkdir()
             else:
                 LocalGit().export_head(Path(repo).expanduser(), checkout)
+                # Apply the worker exclusion policy to the exported tree before
+                # inventory or the planner can observe it; the export has no Git metadata.
+                for root, dirs, files in os.walk(checkout, topdown=True, followlinks=False):
+                    for name in dirs[:]:
+                        path = Path(root) / name
+                        if LocalGit._excluded(path.relative_to(checkout)):
+                            if path.is_symlink():
+                                path.unlink()
+                            else:
+                                shutil.rmtree(path)
+                            dirs.remove(name)
+                    for name in files:
+                        path = Path(root) / name
+                        if LocalGit._excluded(path.relative_to(checkout)):
+                            path.unlink()
             home = build_codex_home(temp)
             try:
                 _seed_home(home, config)
