@@ -6,10 +6,12 @@ import argparse
 import json
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import get_type_hints
 from pathlib import Path
 
-from .schema import JsonModel, ValidationError, _identifier, load_json
+from .notify import export_pending_approvals
+from .schema import JsonModel, ValidationError, _decode, _identifier, load_json
 
 
 @dataclass(frozen=True)
@@ -23,8 +25,27 @@ class BacklogGoal(JsonModel):
     planner_model: str = 'gpt-6.2-sol'
     planner_effort: str = 'low'
     tradeoff: str = 'balanced'
+    env: dict[str, str] | None = None
+
+    def __post_init__(self):
+        for name, annotation in get_type_hints(type(self)).items():
+            if name != 'env':
+                _decode(getattr(self, name), annotation, f'{type(self).__name__}.{name}', wire=False)
+        self.validate()
+
+    @classmethod
+    def from_dict(cls, data, *, location=''):
+        if type(data) is not dict or 'env' not in data:
+            return super().from_dict(data, location=location)
+        fields = dict(data)
+        env = fields.pop('env')
+        return replace(super().from_dict(fields, location=location), env=env)
 
     def validate(self):
+        if self.env is not None and (type(self.env) is not dict or any(
+                type(key) is not str or not key or type(value) is not str
+                for key, value in self.env.items())):
+            raise ValidationError('env must map non-empty string keys to string values')
         _identifier(self.run_id)
         if not self.acceptance:
             raise ValidationError('acceptance must not be empty')
@@ -59,7 +80,8 @@ def _child(command):
 def run_backlog(repo: Path, work_dir: Path, goals: tuple[BacklogGoal, ...], *,
                 auto_apply: bool = False, stop_on_failure: bool = True,
                 records_db: Path | None = None, auth_source: Path | None = None,
-                codex_bin: Path | None = None, execute_goal=None, apply_goal=None) -> dict:
+                codex_bin: Path | None = None, notify_queue: Path | None = None,
+                execute_goal=None, apply_goal=None) -> dict:
     repo, work_dir = Path(repo), Path(work_dir)
 
     def execute(item, repository, run_dir):
@@ -68,6 +90,8 @@ def run_backlog(repo: Path, work_dir: Path, goals: tuple[BacklogGoal, ...], *,
         for criterion in item.acceptance:
             command.extend(['--acceptance', criterion])
         command.extend(['--verify-cmd', item.verify_cmd])
+        for key, value in (item.env or {}).items():
+            command.extend(['--env', f'{key}={value}'])
         for flag, value in (('--records-db', records_db), ('--auth-source', auth_source),
                             ('--codex-bin', codex_bin), ('--model', item.model),
                             ('--effort', item.effort), ('--planner-model', item.planner_model),
@@ -95,7 +119,11 @@ def run_backlog(repo: Path, work_dir: Path, goals: tuple[BacklogGoal, ...], *,
             if state_path.exists() and json.loads(state_path.read_text(encoding='utf-8')).get('status') == 'passed':
                 result['status'] = 'skipped_passed'
                 continue
-            outcome = execute_goal(item, repo, run_dir)
+            try:
+                outcome = execute_goal(item, repo, run_dir)
+            finally:
+                if notify_queue is not None:
+                    export_pending_approvals(run_dir, notify_queue)
             status = outcome.get('status') if isinstance(outcome, dict) else outcome
             if status != 'passed':
                 raise RuntimeError(f'goal did not pass: {status}')
@@ -126,6 +154,7 @@ def main(argv=None) -> int:
     parser.add_argument('--records-db', type=Path)
     parser.add_argument('--auth-source', type=Path)
     parser.add_argument('--codex-bin', type=Path)
+    parser.add_argument('--notify-queue', type=Path)
     args = parser.parse_args(argv)
     try:
         goals = load_backlog(args.backlog)
@@ -134,7 +163,8 @@ def main(argv=None) -> int:
         return 2
     result = run_backlog(args.repo, args.work_dir, goals, auto_apply=args.auto_apply,
                          stop_on_failure=not args.continue_on_failure, records_db=args.records_db,
-                         auth_source=args.auth_source, codex_bin=args.codex_bin)
+                         auth_source=args.auth_source, codex_bin=args.codex_bin,
+                         notify_queue=args.notify_queue)
     print(json.dumps(result, sort_keys=True, separators=(',', ':')))
     return int(result['status'] != 'passed')
 

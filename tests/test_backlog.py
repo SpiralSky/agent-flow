@@ -8,6 +8,7 @@ from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
+from agent_flow.approvals import Approvals
 from agent_flow.backlog import BacklogGoal, load_backlog, main, run_backlog
 from agent_flow.schema import ValidationError
 
@@ -30,6 +31,61 @@ class BacklogTests(unittest.TestCase):
             self.path.write_text(json.dumps(data))
             with self.assertRaises(ValidationError):
                 load_backlog(self.path)
+
+    def test_env_validation_and_loading(self):
+        env = {'EMPTY': '', 'SPACE': '  ', 'EQUAL': 'a=b'}
+        self.assertEqual(BacklogGoal('a', 'goal', ('one',), 'true', env=env).env, env)
+        self.data[0]['env'] = env
+        self.path.write_text(json.dumps(self.data[:1]))
+        self.assertEqual(load_backlog(self.path)[0].env, env)
+        for invalid in ({'': 'x'}, {'KEY': 1}, {1: 'x'}, [], 'bad'):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValidationError):
+                    BacklogGoal('a', 'goal', ('one',), 'true', env=invalid)
+                # JSON object keys are always strings, so use other invalid shapes on the wire.
+                if invalid != {1: 'x'}:
+                    self.data[0]['env'] = invalid
+                    self.path.write_text(json.dumps(self.data[:1]))
+                    with self.assertRaises(ValidationError):
+                        load_backlog(self.path)
+
+    def test_notifications_for_success_and_failure(self):
+        for failing, continue_after, expected in ((None, False, ['a', 'b', 'c']),
+                                                   ('b', False, ['a', 'b']),
+                                                   ('b', True, ['a', 'b', 'c'])):
+            with self.subTest(failing=failing, continue_after=continue_after):
+                work = self.root / f'work-{failing}-{continue_after}'
+                queue = work / 'queue.md'
+                calls = []
+                def execute(item, repo, run):
+                    calls.append(item.run_id)
+                    run.mkdir(parents=True)
+                    Approvals(run / 'approvals.sqlite').request(
+                        item.run_id, scope='local', reason='consent', rule='R8', actor='worker')
+                    if item.run_id == failing:
+                        raise RuntimeError('child failed')
+                    return 'passed'
+                result = run_backlog(self.root, work, self.goals, notify_queue=queue,
+                                     stop_on_failure=not continue_after, execute_goal=execute)
+                self.assertEqual(calls, expected)
+                self.assertEqual(result['failed'], int(failing is not None))
+                content = queue.read_text()
+                for run_id in expected:
+                    self.assertIn(f'approval_id: "{run_id}"', content)
+                if failing and not continue_after:
+                    self.assertEqual(result['results'][2]['status'], 'not_run')
+        with patch('agent_flow.backlog.export_pending_approvals') as export:
+            run_backlog(self.root, self.root, self.goals[:1], execute_goal=lambda *args: 'passed')
+            export.assert_not_called()
+
+    def test_main_notify_queue_flag(self):
+        self.path.write_text(json.dumps(self.data[:1]))
+        queue = self.root / 'queue.md'
+        with patch('agent_flow.backlog.run_backlog', return_value={'status': 'passed'}) as run, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(main(['--repo', str(self.root), '--work-dir', str(self.root),
+                                   '--backlog', str(self.path), '--notify-queue', str(queue)]), 0)
+        self.assertEqual(run.call_args.kwargs['notify_queue'], queue)
 
     def test_sequential_and_apply(self):
         calls = []
@@ -62,7 +118,7 @@ class BacklogTests(unittest.TestCase):
         self.assertEqual((result['skipped'], result['failed']), (1, 1))
 
     def test_default_adapters(self):
-        goal = BacklogGoal('a', 'goal', ('first', 'second'), 'verify', 'm', 'high', 'p', 'low', 'cheap')
+        goal = BacklogGoal('a', 'goal', ('first', 'second'), 'verify', 'm', 'high', 'p', 'low', 'cheap', {'EMPTY': '', 'SPACE': '  ', 'EQUAL': 'a=b'})
         with patch('agent_flow.backlog.subprocess.run', side_effect=[
                 subprocess.CompletedProcess([], 0, '{"status":"passed"}', ''),
                 subprocess.CompletedProcess([], 0, '{"applied":true}', '')]) as run:
@@ -72,6 +128,7 @@ class BacklogTests(unittest.TestCase):
         self.assertEqual(run.call_args_list[0].args[0], [sys.executable, '-m', 'agent_flow', 'run',
             '--repo', str(self.root), '--run-dir', str(self.root / 'work/a'), '--run-id', 'a',
             '--goal', 'goal', '--acceptance', 'first', '--acceptance', 'second', '--verify-cmd', 'verify',
+            '--env', 'EMPTY=', '--env', 'SPACE=  ', '--env', 'EQUAL=a=b',
             '--records-db', 'db', '--auth-source', 'auth', '--codex-bin', 'codex', '--model', 'm',
             '--effort', 'high', '--planner-model', 'p', '--planner-effort', 'low', '--tradeoff', 'cheap'])
         self.assertEqual(run.call_args_list[1].args[0], [sys.executable, '-m', 'agent_flow', 'apply',
