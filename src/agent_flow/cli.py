@@ -15,6 +15,7 @@ from .codex import CodexConfig, CodexProcesses, codex_planner
 from .harness import MEMORY_KIB, check_contracts, detect_write_conflicts, mem_available_kib
 from .manager import run_goal
 from .records import stable_id
+from .report import summarize_run
 from .runner import Verification
 from .schema import Goal, PlanManifest, ValidationError, _identifier
 from .state import StateStore
@@ -93,6 +94,8 @@ def main(argv: list[str] | None = None) -> int:
     contracts.add_argument("manifest", type=Path)
     state = commands.add_parser("inspect-state", help="print the latest durable run state")
     state.add_argument("state_path", type=Path)
+    report = commands.add_parser("report", help="summarize a run")
+    report.add_argument("run_dir", type=Path)
     commands.add_parser("check-host", help="report live memory admission")
     run = commands.add_parser("run", help="plan, execute, and verify a goal with Codex")
     run.add_argument("--repo", required=True, type=Path)
@@ -133,6 +136,9 @@ def main(argv: list[str] | None = None) -> int:
                 return int(bool(failures))
             case "inspect-state":
                 result = StateStore(args.state_path).inspect().to_dict()
+            case "report":
+                print(json.dumps(summarize_run(args.run_dir), sort_keys=True, separators=(",", ":")))
+                return 0
             case "check-host":
                 available = mem_available_kib()
                 result = {"available_kib": available, "resources": {
