@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -116,6 +117,60 @@ class BacklogTests(unittest.TestCase):
         self.assertEqual(calls, ['b'])
         self.assertEqual(result['results'][1]['error'], 'apply broke')
         self.assertEqual((result['skipped'], result['failed']), (1, 1))
+
+    def test_progress_snapshots(self):
+        for continue_after in (False, True):
+            with self.subTest(continue_after=continue_after):
+                work = self.root / str(continue_after) / 'work'
+                (work / 'a').mkdir(parents=True)
+                (work / 'a' / 'state.json').write_text('{"status":"passed"}')
+                snapshots, temp_names = [], []
+                def replace_snapshot(source, destination):
+                    source, destination = Path(source), Path(destination)
+                    self.assertEqual(source.parent, work)
+                    self.assertEqual(destination, work / 'backlog_state.json')
+                    temp_names.append(source.name)
+                    snapshots.append(json.loads(source.read_text()))
+                    os_replace(source, destination)
+                def execute(item, repo, run):
+                    current = json.loads((work / 'backlog_state.json').read_text())
+                    self.assertEqual(current['status'], 'running')
+                    self.assertEqual(current['current_run_id'], item.run_id)
+                    return 'passed'
+                def apply(run, repo):
+                    if run.name == 'b':
+                        return False
+                    return True
+                os_replace = os.replace
+                with patch('agent_flow.backlog.os.replace', side_effect=replace_snapshot):
+                    result = run_backlog(self.root, work, self.goals, auto_apply=True,
+                                         stop_on_failure=not continue_after,
+                                         execute_goal=execute, apply_goal=apply)
+                self.assertEqual(len(temp_names), len(set(temp_names)))
+                self.assertEqual(list(work.glob('.backlog-state-*.tmp')), [])
+                self.assertEqual([s['current_run_id'] for s in snapshots],
+                                 [x for run_id in ('a', 'b', *(['c'] if continue_after else []))
+                                  for x in (run_id, None)] + [None])
+                self.assertTrue(all(s['schema_version'] == 1 and s['status'] == 'running'
+                                    for s in snapshots[:-1]))
+                self.assertEqual(snapshots[1]['results'][0]['status'], 'skipped_passed')
+                self.assertEqual(snapshots[3]['results'][1]['status'], 'failed')
+                self.assertEqual(snapshots[3]['failed'], 1)
+                self.assertEqual(snapshots[-1], {**result, 'schema_version': 1, 'current_run_id': None})
+                self.assertEqual(json.loads((work / 'backlog_state.json').read_text()), snapshots[-1])
+                self.assertEqual(result['results'][2]['status'], 'passed' if continue_after else 'not_run')
+
+    def test_empty_snapshot_and_replace_failure_cleanup(self):
+        work = self.root / 'nested' / 'work'
+        result = run_backlog(self.root, work, ())
+        self.assertEqual(json.loads((work / 'backlog_state.json').read_text()),
+                         {**result, 'schema_version': 1, 'current_run_id': None})
+        original = (work / 'backlog_state.json').read_text()
+        with patch('agent_flow.backlog.os.replace', side_effect=OSError('replace failed')):
+            with self.assertRaisesRegex(OSError, 'replace failed'):
+                run_backlog(self.root, work, self.goals[:1])
+        self.assertEqual((work / 'backlog_state.json').read_text(), original)
+        self.assertEqual(list(work.glob('.backlog-state-*.tmp')), [])
 
     def test_default_adapters(self):
         goal = BacklogGoal('a', 'goal', ('first', 'second'), 'verify', 'm', 'high', 'p', 'low', 'cheap', {'EMPTY': '', 'SPACE': '  ', 'EQUAL': 'a=b'})

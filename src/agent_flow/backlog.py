@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import tempfile
 import subprocess
 import sys
 from dataclasses import dataclass, replace
@@ -82,7 +84,15 @@ def run_backlog(repo: Path, work_dir: Path, goals: tuple[BacklogGoal, ...], *,
                 records_db: Path | None = None, auth_source: Path | None = None,
                 codex_bin: Path | None = None, notify_queue: Path | None = None,
                 execute_goal=None, apply_goal=None) -> dict:
+    """Run goals and publish progress in ``work_dir/backlog_state.json``.
+
+    The version 1 snapshot contains the return summary plus schema_version and
+    current_run_id. Its status is running until the terminal summary is written;
+    unprocessed goals have not_run results. Each snapshot replaces the previous
+    file atomically using a unique temporary file in the same directory.
+    """
     repo, work_dir = Path(repo), Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
 
     def execute(item, repository, run_dir):
         command = [sys.executable, '-m', 'agent_flow', 'run', '--repo', str(repository),
@@ -106,42 +116,64 @@ def run_backlog(repo: Path, work_dir: Path, goals: tuple[BacklogGoal, ...], *,
 
     execute_goal = execute_goal or execute
     apply_goal = apply_goal or apply
-    results = []
+    results = [{'run_id': item.run_id, 'status': 'not_run', 'applied': False, 'error': None}
+               for item in goals]
+
+    def summary():
+        failed = sum(r['status'] == 'failed' for r in results)
+        return {'status': 'stopped' if failed else 'passed', 'total': len(goals),
+                'passed': sum(r['status'] == 'passed' for r in results),
+                'skipped': sum(r['status'] == 'skipped_passed' for r in results),
+                'failed': failed, 'results': results}
+
+    def publish(status, current_run_id):
+        snapshot = {**summary(), 'schema_version': 1, 'status': status,
+                    'current_run_id': current_run_id}
+        fd, name = tempfile.mkstemp(dir=work_dir, prefix='.backlog-state-', suffix='.tmp')
+        temp = Path(name)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                json.dump(snapshot, stream, allow_nan=False)
+                stream.write('\n')
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp, work_dir / 'backlog_state.json')
+        finally:
+            temp.unlink(missing_ok=True)
+
     stopped = False
-    for item in goals:
-        result = {'run_id': item.run_id, 'status': 'not_run', 'applied': False, 'error': None}
-        results.append(result)
+    for item, result in zip(goals, results):
         if stopped:
-            continue
+            break
+        publish('running', item.run_id)
         run_dir = work_dir / item.run_id
         try:
             state_path = run_dir / 'state.json'
             if state_path.exists() and json.loads(state_path.read_text(encoding='utf-8')).get('status') == 'passed':
                 result['status'] = 'skipped_passed'
-                continue
-            try:
-                outcome = execute_goal(item, repo, run_dir)
-            finally:
-                if notify_queue is not None:
-                    export_pending_approvals(run_dir, notify_queue)
-            status = outcome.get('status') if isinstance(outcome, dict) else outcome
-            if status != 'passed':
-                raise RuntimeError(f'goal did not pass: {status}')
-            if auto_apply:
-                applied = apply_goal(run_dir, repo)
-                if applied is False or (isinstance(applied, dict) and applied.get('applied') is False):
-                    raise RuntimeError('apply failed')
-                result['applied'] = True
-            result['status'] = 'passed'
+            else:
+                try:
+                    outcome = execute_goal(item, repo, run_dir)
+                finally:
+                    if notify_queue is not None:
+                        export_pending_approvals(run_dir, notify_queue)
+                status = outcome.get('status') if isinstance(outcome, dict) else outcome
+                if status != 'passed':
+                    raise RuntimeError(f'goal did not pass: {status}')
+                if auto_apply:
+                    applied = apply_goal(run_dir, repo)
+                    if applied is False or (isinstance(applied, dict) and applied.get('applied') is False):
+                        raise RuntimeError('apply failed')
+                    result['applied'] = True
+                result['status'] = 'passed'
         except Exception as exc:
             result['status'] = 'failed'
             result['error'] = str(exc) or type(exc).__name__
             stopped = stop_on_failure
-    failed = sum(r['status'] == 'failed' for r in results)
-    return {'status': 'stopped' if failed else 'passed', 'total': len(goals),
-            'passed': sum(r['status'] == 'passed' for r in results),
-            'skipped': sum(r['status'] == 'skipped_passed' for r in results),
-            'failed': failed, 'results': results}
+        publish('running', None)
+    result_summary = summary()
+    publish(result_summary['status'], None)
+    return result_summary
 
 
 def main(argv=None) -> int:
