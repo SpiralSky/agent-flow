@@ -65,6 +65,34 @@ class SchemaTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             DecisionPolicy("balanced", eta_multiplier=float("inf"))
 
+    def test_unit_integration_wave_manifest_serialization(self):
+        legacy = manifest().to_dict()
+        self.assertTrue(all("integration_wave" not in unit for unit in legacy["units"]))
+        loaded = PlanManifest.from_dict(legacy)
+        self.assertIsNone(loaded.units[0].integration_wave)
+        self.assertEqual(loaded.to_dict(), legacy)
+        self.assertEqual(PlanManifest.from_json(loaded.to_json()).to_dict(), legacy)
+
+        for priority in (0, 3, None):
+            data = manifest().to_dict()
+            data["units"][0]["integration_wave"] = priority
+            with self.subTest(priority=priority):
+                loaded = PlanManifest.from_dict(data)
+                self.assertEqual(loaded.units[0].integration_wave, priority)
+                if priority is None:
+                    del data["units"][0]["integration_wave"]
+                self.assertEqual(loaded.to_dict(), data)
+                self.assertEqual(PlanManifest.from_json(loaded.to_json()), loaded)
+
+        for priority in (-1, True, 1.5, "1", [], {}):
+            data = manifest().to_dict()
+            data["units"][0]["integration_wave"] = priority
+            with self.subTest(invalid_priority=priority), self.assertRaises(ValidationError):
+                PlanManifest.from_dict(data)
+        self.assertEqual(DecisionPolicy("balanced").to_dict()["integration_wave"], False)
+        self.assertTrue(DecisionPolicy.from_dict({"tradeoff": "balanced",
+                                                  "integration_wave": True}).integration_wave)
+
     def test_paths_slices_contracts_and_tags(self):
         for path in ("/abs", "../escape", "x/../file", "x//file", "./file", ".", "C:/x",
                      "x\\y", ".git/config", ".steward/x"):

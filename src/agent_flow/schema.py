@@ -106,7 +106,12 @@ class JsonModel:
         return json.loads(self.to_json())
 
     def to_json(self) -> str:
-        return json.dumps(asdict(self), allow_nan=False, sort_keys=True)
+        def omit_unset_wave(items):
+            return {key: value for key, value in items
+                    if key != "integration_wave" or value is not None}
+
+        return json.dumps(asdict(self, dict_factory=omit_unset_wave),
+                          allow_nan=False, sort_keys=True)
 
 
 def require_repo_path(path: str) -> None:
@@ -203,6 +208,7 @@ class TaskUnit(JsonModel):
     resource_class: ResourceClass = "light"
     tags: dict[str, str] = field(default_factory=dict)
     eta_seconds: float | None = None
+    integration_wave: int | None = None
 
     def validate(self):
         _identifier(self.unit_id)
@@ -222,6 +228,8 @@ class TaskUnit(JsonModel):
                 raise ValidationError("tag values must be compact labels")
         if self.eta_seconds is not None and self.eta_seconds <= 0:
             raise ValidationError("eta_seconds must be positive")
+        if self.integration_wave is not None and self.integration_wave < 0:
+            raise ValidationError("integration_wave must be nonnegative")
 
 
 @dataclass(frozen=True)
