@@ -415,6 +415,42 @@ class CLITests(unittest.TestCase):
         self.assertFalse(missing.exists())
         self.assertFalse(missing.parent.exists())
 
+    def test_calibrate_module_entry_point(self):
+        database = self.repo / "calibration.sqlite"
+        records = Records(database)
+        records.add("journal", "launch", {"run_id": "run", "sequence": 1,
+                    "event": "launch_intent", "unit_id": "one",
+                    "data": {"attempt_id": "attempt", "eta_seconds": 10,
+                             "model": "model", "effort": "high"}})
+        records.add("journal", "finish", {"run_id": "run", "sequence": 2,
+                    "event": "finished", "unit_id": "one",
+                    "data": {"attempt_id": "attempt", "elapsed_seconds": 15}})
+        before = database.read_bytes()
+
+        def invoke(path):
+            return subprocess.run(
+                [sys.executable, "-m", "agent_flow", "calibrate", str(path)],
+                capture_output=True, text=True, cwd=self.repo, timeout=5,
+                env={**os.environ, "PYTHONPATH": str(Path.cwd() / "src")})
+
+        result = invoke(database)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        metrics = {"sample_count": 1, "mae_seconds": 5, "median_ratio": 1.5,
+                   "scaled_mae_seconds": 0.0}
+        expected = {**metrics, "groups": [{"model": "model", "effort": "high", **metrics}]}
+        self.assertEqual(result.stdout, json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n")
+        self.assertEqual(database.read_bytes(), before)
+
+        missing = self.repo / "missing" / "records.sqlite"
+        result = invoke(missing)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("agent-flow:", result.stderr)
+        self.assertIn(str(missing), result.stderr)
+        self.assertFalse(missing.exists())
+        self.assertFalse(missing.parent.exists())
+
     def test_records_missing_database_does_not_create_file(self):
         missing = self.repo / "missing" / "records.sqlite"
         result = self.cli("records", missing)

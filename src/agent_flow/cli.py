@@ -19,7 +19,7 @@ from .codex import CodexConfig, CodexProcesses, codex_planner
 from .harness import MEMORY_KIB, check_contracts, detect_write_conflicts, mem_available_kib
 from .manager import run_goal
 from .records import Records, stable_id
-from .report import run_status, summarize_history, summarize_records, summarize_run
+from .report import calibrate_eta, run_status, summarize_history, summarize_records, summarize_run
 from .runner import Limits, Verification
 from .schema import Goal, PlanManifest, ValidationError, _identifier
 from .state import StateStore
@@ -156,6 +156,8 @@ def main(argv: list[str] | None = None) -> int:
     records.add_argument("db_path", type=Path)
     history = commands.add_parser("history", help="summarize run history")
     history.add_argument("db_path", type=Path)
+    calibrate = commands.add_parser("calibrate", help="calibrate ETA estimates")
+    calibrate.add_argument("db_path", type=Path)
     approvals = commands.add_parser("approvals", help="list approval requests")
     approvals.add_argument("run_dir", type=Path)
     approve = commands.add_parser("approve", help="respond to an approval request")
@@ -232,6 +234,9 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             case "history":
                 print(json.dumps(summarize_history(args.db_path), sort_keys=True, separators=(",", ":")))
+                return 0
+            case "calibrate":
+                print(json.dumps(calibrate_eta(args.db_path), sort_keys=True, separators=(",", ":")))
                 return 0
             case "approvals":
                 result = Approvals(args.run_dir / "approvals.sqlite").requests()
