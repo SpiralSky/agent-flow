@@ -13,6 +13,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
+from ._worker import atomic_json
 from .approvals import Approvals
 from .codex import CodexConfig, CodexProcesses, codex_planner
 from .harness import MEMORY_KIB, check_contracts, detect_write_conflicts, mem_available_kib
@@ -47,13 +48,6 @@ def _run(args):
     run_id = args.run_id if args.run_id is not None else stable_id(
         "run", [str(repo), str(directory), objective, criteria, args.tradeoff])
     _identifier(run_id)
-    if not args.verify_cmd.strip():
-        raise ValidationError("--verify-cmd must be nonempty")
-    for option in ("model", "planner_model", "planner_effort"):
-        value = getattr(args, option)
-        if value is not None and not value.strip():
-            raise ValidationError(f"--{option.replace('_', '-')} must be nonempty")
-
     manifest = _manifest(args.manifest.expanduser()) if args.manifest is not None else None
     goal = Goal(run_id, objective, criteria, args.tradeoff)
     if manifest is not None:
@@ -63,11 +57,21 @@ def _run(args):
             raise ValidationError("goal, acceptance criteria, and tradeoff must match the manifest")
         goal = frozen
 
+    return _execute(args, repo, directory, run_id, goal, manifest)
+
+
+def _execute(args, repo, directory, run_id, goal, manifest):
+    if not args.verify_cmd.strip():
+        raise ValidationError("--verify-cmd must be nonempty")
+    for option in ("model", "planner_model", "planner_effort"):
+        value = getattr(args, option)
+        if value is not None and not value.strip():
+            raise ValidationError(f"--{option.replace('_', '-')} must be nonempty")
     executable = str(args.codex_bin.expanduser().absolute()) if args.codex_bin else "codex"
     binary = shutil.which(executable)
     if binary is None:
         raise ValidationError(f"Codex executable not found or not executable: {executable}")
-    auth = args.auth_source.expanduser().absolute() if args.auth_source is not None else None
+    auth = args.auth_source.expanduser().resolve() if args.auth_source is not None else None
     if auth is not None:
         if auth.is_dir():
             auth /= "auth.json"
@@ -79,6 +83,22 @@ def _run(args):
     planner = manifest if manifest is not None else codex_planner(
         config, repo=repo, model=args.planner_model, effort=args.planner_effort,
         usage_path=directory / "planner_usage.json")
+    records_path = args.records_db.expanduser().resolve() if args.records_db is not None else None
+    settings = {"repo": str(repo), "run_id": run_id, "verify_cmd": args.verify_cmd,
+                "tool_timeout": args.tool_timeout, "codex_bin": str(Path(binary).absolute()),
+                "auth_source": str(auth) if auth is not None else None,
+                "records_db": str(records_path) if records_path is not None else None,
+                "model": args.model, "effort": args.effort,
+                "planner_model": args.planner_model, "planner_effort": args.planner_effort}
+
+    def publish(frozen):
+        path = directory / "manifest.json"
+        if path.exists():
+            if _manifest(path) != frozen:
+                raise ValidationError("saved manifest disagrees with run intake")
+        else:
+            atomic_json(path, frozen.to_dict())
+        atomic_json(directory / "run_config.json", settings)
 
     def verify(checkout, _):
         result = subprocess.run(args.verify_cmd, cwd=checkout, shell=True,
@@ -87,10 +107,10 @@ def _run(args):
         return Verification(result.returncode == 0, result.stdout)
 
     managed = run_goal(repo, directory, run_id, goal, planner=planner,
-                       processes=CodexProcesses(config), verify=verify,
+                       processes=CodexProcesses(config), verify=verify, on_manifest=publish,
                        worker_model=args.model, worker_effort=args.effort,
                        limits=Limits(tool_seconds=args.tool_timeout),
-                       records=Records(args.records_db.expanduser()) if args.records_db is not None else None)
+                       records=Records(records_path) if records_path is not None else None)
     run = managed.run
     summary = {"status": run.state.status, "commit": run.commit,
                "integration_repo": str(run.integration_repo),
@@ -98,6 +118,22 @@ def _run(args):
                "record_count": len(managed.record_ids)}
     print(json.dumps(summary, sort_keys=True, separators=(",", ":")))
     return int(run.state.status != "passed")
+
+
+def _resume(args):
+    directory = args.run_dir.expanduser().resolve()
+    manifest = _manifest(directory / "manifest.json")
+    settings = json.loads((directory / "run_config.json").read_text(encoding="utf-8"))
+    for name in ("verify_cmd", "tool_timeout", "codex_bin", "auth_source", "records_db",
+                 "model", "effort", "planner_model", "planner_effort"):
+        value = getattr(args, name)
+        if value is None:
+            value = settings[name]
+        if name in ("codex_bin", "auth_source", "records_db") and value is not None:
+            value = Path(value)
+        setattr(args, name, value)
+    repo = Path(settings["repo"]).expanduser().resolve(strict=True)
+    return _execute(args, repo, directory, settings["run_id"], manifest.goal, manifest)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -148,12 +184,25 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--planner-model", default="gpt-6.2-sol")
     run.add_argument("--planner-effort", default="low")
     run.add_argument("--manifest", type=Path, help="frozen plan to use without invoking a planner")
+    resume = commands.add_parser("resume", help="resume a saved run")
+    resume.add_argument("run_dir", type=Path)
+    resume.add_argument("--records-db", type=Path)
+    resume.add_argument("--verify-cmd")
+    resume.add_argument("--tool-timeout", type=_tool_timeout, metavar="SECONDS")
+    resume.add_argument("--codex-bin", type=Path)
+    resume.add_argument("--auth-source", type=Path)
+    resume.add_argument("--model")
+    resume.add_argument("--effort", choices=("low", "medium", "high", "xhigh"))
+    resume.add_argument("--planner-model")
+    resume.add_argument("--planner-effort")
     args = parser.parse_args(argv)
 
     try:
         match args.command:
             case "run":
                 return _run(args)
+            case "resume":
+                return _resume(args)
             case "validate-manifest":
                 plan = _manifest(args.path)
                 result = {"valid": True, "goal_id": plan.goal.goal_id, "units": len(plan.units),

@@ -39,7 +39,7 @@ class ManagedResult:
 def run_goal(repo, run_dir, run_id, request, *, planner, processes, verify,
              goal_id=None, acceptance_criteria=(), tradeoff="balanced",
              records: Records | None = None, comparison: Comparison | None = None, evaluate=None,
-             now=lambda: datetime.now(UTC), **runner_options) -> ManagedResult:
+             now=lambda: datetime.now(UTC), on_manifest=None, **runner_options) -> ManagedResult:
     """Run a goal using a callable planner (goal, decision) or a frozen manifest.
 
     The verifier is an explicit, local callback (checkout, manifest) returning
@@ -75,6 +75,8 @@ def run_goal(repo, run_dir, run_id, request, *, planner, processes, verify,
             decision = Decision(DecisionPolicy.from_dict(saved["policy"]),
                                 tuple(tuple(cohort) for cohort in saved["cohorts"]),
                                 tuple(saved["inference_ids"]))
+        if on_manifest is not None:
+            on_manifest(manifest)
         optimizer_ids = tuple(saved.get("optimizer_record_ids", ()))
         if (comparison is not None and (comparison.pre_run or comparison.cadence_seconds)
                 and not optimizer_ids and not (directory / "plan.json").exists()):
