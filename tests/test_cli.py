@@ -401,7 +401,8 @@ class CLITests(unittest.TestCase):
         self.assertEqual(result.stderr, "")
         expected = {"total_runs": 1, "runs": [
             {"run_id": "history-run", "status": "pending", "unit_count": 1,
-             "attempt_count": 1, "failure_reasons": []}],
+             "attempt_count": 1, "failure_reasons": [],
+             "timing": {"estimated_seconds": 0.0, "elapsed_seconds": 0.0}}],
             "counts_by_status": {"pending": 1}, "top_failure_reasons": []}
         self.assertEqual(result.stdout, json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n")
 

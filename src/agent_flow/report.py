@@ -54,10 +54,30 @@ def _usage_totals(directory):
     return totals, planner_totals
 
 
+def _timing(events):
+    """Aggregate initial estimates and one observed duration per attempt."""
+    launches = {}
+    attempts = {}
+    for item in sorted(events, key=lambda event: event["sequence"]):
+        data = item.get("data", {})
+        unit = item.get("unit_id")
+        if item["event"] == "launch_intent" and unit is not None:
+            launches.setdefault(unit, data.get("eta_seconds"))
+        elapsed = data.get("elapsed_seconds")
+        attempt = data.get("attempt_id")
+        if (unit is not None and isinstance(attempt, str)
+                and type(elapsed) in (int, float)):
+            attempts.setdefault((unit, attempt), elapsed)
+    estimates = [value for value in launches.values() if type(value) in (int, float)]
+    return {"estimated_seconds": round(sum(estimates, 0.0), 2),
+            "elapsed_seconds": round(sum(attempts.values(), 0.0), 2)}, bool(estimates or attempts)
+
+
 def summarize_run(run_dir, *, records_db=None):
     """Summarize the latest durable state and artifacts in a run directory."""
     directory = Path(run_dir)
-    state = StateStore(directory / "state.json").inspect()
+    store = StateStore(directory / "state.json")
+    state = store.inspect()
     totals, planner_totals = _usage_totals(directory)
     database = Path(records_db).expanduser() if records_db is not None else directory / "records.sqlite"
     if records_db is None and not database.exists():
@@ -66,6 +86,9 @@ def summarize_run(run_dir, *, records_db=None):
         counts = summarize_records(database)["record_counts"]
     report = {"status": state.status, "unit_statuses": state.unit_statuses,
               "token_totals": totals, "record_counts": counts}
+    timing, has_timing = _timing(event.to_dict() for event in store.events())
+    if has_timing:
+        report["timing"] = timing
     if planner_totals is not None:
         report["planner_token_totals"] = planner_totals
     return report
@@ -157,7 +180,8 @@ def summarize_history(records_db):
                 if not isinstance(run_id, str) or type(sequence) is not int:
                     raise ValueError("invalid journal run_id or sequence")
                 run = runs.setdefault(run_id, {"sequence": -1, "attempts": set(),
-                                               "failure_reasons": set()})
+                                               "failure_reasons": set(), "events": []})
+                run["events"].append(item)
                 state = item.get("state_after")
                 if state is not None and sequence > run["sequence"]:
                     status = state["status"]
@@ -178,7 +202,8 @@ def summarize_history(records_db):
                         run["failure_reasons"].add(reason)
         summaries = [{"run_id": run_id, "status": run["status"],
                       "unit_count": run["unit_count"], "attempt_count": len(run["attempts"]),
-                      "failure_reasons": sorted(run["failure_reasons"])}
+                      "failure_reasons": sorted(run["failure_reasons"]),
+                      "timing": _timing(run["events"])[0]}
                      for run_id, run in runs.items()]
         counts = dict(Counter(run["status"] for run in summaries))
         return {"total_runs": len(summaries), "runs": summaries, "counts_by_status": counts,

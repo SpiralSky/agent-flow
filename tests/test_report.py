@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_flow.approvals import Approvals
-from agent_flow.report import run_status, summarize_history
+from agent_flow.report import run_status, summarize_history, summarize_run
 from agent_flow.records import Records
 from agent_flow.schema import RunState, ValidationError
 from agent_flow.state import StateStore
@@ -151,14 +151,50 @@ class ReportTests(unittest.TestCase):
             "total_runs": 2,
             "runs": [
                 {"run_id": "second", "status": "passed", "unit_count": 1,
-                 "attempt_count": 1, "failure_reasons": ["other"]},
+                 "attempt_count": 1, "failure_reasons": ["other"],
+                 "timing": {"estimated_seconds": 0.0, "elapsed_seconds": 0.0}},
                 {"run_id": "run", "status": "failed", "unit_count": 2,
-                 "attempt_count": 2, "failure_reasons": ["timeout"]},
+                 "attempt_count": 2, "failure_reasons": ["timeout"],
+                 "timing": {"estimated_seconds": 0.0, "elapsed_seconds": 0.0}},
             ],
             "counts_by_status": {"passed": 1, "failed": 1},
             "top_failure_reasons": [{"reason": "timeout", "count": 2},
                                     {"reason": "other", "count": 1}],
         })
+
+    def test_timing_uses_initial_estimates_and_each_attempt_once(self):
+        state = self.initial
+        for event, unit, data in (
+            ("launch_intent", "first", {"attempt_id": "a", "eta_seconds": 1.234}),
+            ("stop_intent", "first", {"attempt_id": "a", "elapsed_seconds": 0.334}),
+            ("worker_failure", "first", {"attempt_id": "a", "elapsed_seconds": 0.334}),
+            ("launch_intent", "first", {"attempt_id": "b", "eta_seconds": 99}),
+            ("capture_intent", "first", {"attempt_id": "b", "elapsed_seconds": 0.334}),
+            ("candidate_ready", "first", {"attempt_id": "b", "elapsed_seconds": 0.334}),
+            ("launch_intent", "second", {"attempt_id": "c", "eta_seconds": 2.344}),
+            ("contract_stop_intent", "second", {"attempt_id": "c", "elapsed_seconds": 0.334}),
+            ("r8_contract_blocked", "second", {"attempt_id": "c", "elapsed_seconds": 0.334}),
+        ):
+            state = self.store.record(state, event, unit_id=unit, data=data)
+        timing = {"estimated_seconds": 3.58, "elapsed_seconds": 1.0}
+        before = self.store.event_path.read_bytes()
+        self.assertEqual(summarize_run(self.run_dir)["timing"], timing)
+        database = self.root / "timing.sqlite"
+        records = Records(database)
+        records.ingest_journal(self.store)
+        other = StateStore(self.root / "other" / "state.json")
+        other_state = other.initialize(RunState("other", "goal", {"first": "pending"}))
+        other_state = other.record(other_state, "launch_intent", unit_id="first",
+                                   data={"attempt_id": "a", "eta_seconds": 0})
+        other.record(other_state, "worker_failure", unit_id="first",
+                     data={"attempt_id": "a", "elapsed_seconds": 0})
+        self.assertEqual(summarize_run(self.root / "other")["timing"],
+                         {"estimated_seconds": 0.0, "elapsed_seconds": 0.0})
+        records.ingest_journal(other)
+        runs = summarize_history(database)["runs"]
+        self.assertEqual([run["timing"] for run in runs],
+                         [{"estimated_seconds": 0.0, "elapsed_seconds": 0.0}, timing])
+        self.assertEqual(self.store.event_path.read_bytes(), before)
 
     def test_history_missing_database_stays_absent(self):
         database = self.root / "missing" / "history.sqlite"
