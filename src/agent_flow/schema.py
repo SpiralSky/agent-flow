@@ -108,7 +108,8 @@ class JsonModel:
     def to_json(self) -> str:
         def omit_unset_wave(items):
             return {key: value for key, value in items
-                    if key != "integration_wave" or value is not None}
+                    if (key != "integration_wave" or value is not None)
+                    and (key != "allow_empty" or value is not False)}
 
         return json.dumps(asdict(self, dict_factory=omit_unset_wave),
                           allow_nan=False, sort_keys=True)
@@ -209,6 +210,7 @@ class TaskUnit(JsonModel):
     tags: dict[str, str] = field(default_factory=dict)
     eta_seconds: float | None = None
     integration_wave: int | None = None
+    allow_empty: bool = False
 
     def validate(self):
         _identifier(self.unit_id)

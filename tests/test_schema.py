@@ -23,6 +23,19 @@ def manifest():
 
 
 class SchemaTests(unittest.TestCase):
+    def test_allow_empty_wire_compatibility(self):
+        legacy = manifest().to_dict()
+        self.assertNotIn("allow_empty", legacy["units"][0])
+        self.assertEqual(PlanManifest.from_dict(legacy).to_dict(), legacy)
+        legacy["units"][0]["allow_empty"] = True
+        self.assertTrue(PlanManifest.from_dict(legacy).units[0].allow_empty)
+        self.assertEqual(PlanManifest.from_dict(legacy).to_dict(), legacy)
+        legacy["units"][0]["allow_empty"] = False
+        self.assertNotIn("allow_empty", PlanManifest.from_dict(legacy).to_dict()["units"][0])
+        legacy["units"][0]["allow_empty"] = 1
+        with self.assertRaises(ValidationError):
+            PlanManifest.from_dict(legacy)
+
     def test_all_public_schemas_round_trip(self):
         plan = manifest()
         state = replace(RunState.for_manifest("r1", plan), event_sequence=1)
