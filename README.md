@@ -19,6 +19,7 @@ python3 -m agent_flow inspect-state .agent-flow/run/state.json
 python3 -m agent_flow report .agent-flow/run
 python3 -m agent_flow status .agent-flow/run
 python3 -m agent_flow approvals .agent-flow/run
+# Use a request_id from the pending array in either response command:
 python3 -m agent_flow approve .agent-flow/run REQUEST_ID --allow --actor alice
 python3 -m agent_flow approve .agent-flow/run REQUEST_ID --deny --actor alice
 python3 -m agent_flow check-host
@@ -110,11 +111,17 @@ This is a read-only shadow analysis: it opens the database read-only and does
 not change journal data, live seeds, policy, or scheduling. A missing database
 is not created.
 
-`approvals`
-prints the JSON list of requests persisted in `<run-dir>/approvals.sqlite`;
-use a request's `request_id` with `approve` to respond. Specify exactly one of
-the mutually exclusive `--allow` and `--deny` flags and provide the required
-`--actor`. A successful response prints its response ID as a JSON string.
+`agent-flow approvals <run-dir>` inspects pending requests in
+`<run-dir>/approvals.sqlite` and prints JSON shaped as
+`{"pending_count": N, "pending": [...]}`. Use a pending request's `request_id`
+with `agent-flow approve <run-dir> REQUEST_ID` to respond, as shown above.
+Specify exactly one of the mutually exclusive `--allow` and `--deny` flags and
+provide the required `--actor`. A successful response prints its response ID
+as a JSON string.
+
+If the run directory exists but has no approvals database, `approvals` prints
+`{"pending_count": 0, "pending": []}` and exits 0 without creating a database.
+If `<run-dir>` does not exist, it exits 2.
 
 ## Run with Codex
 
