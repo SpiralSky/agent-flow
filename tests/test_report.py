@@ -1,0 +1,98 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+from agent_flow.records import Records
+from agent_flow.schema import RunState
+from agent_flow.state import StateStore
+
+
+class ReportTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.run_dir = self.root / "run"
+        self.store = StateStore(self.run_dir / "state.json")
+        self.initial = self.store.initialize(RunState("run", "goal", {"first": "pending", "second": "pending"}))
+
+    def report(self, directory):
+        env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+        return subprocess.run(
+            [sys.executable, "-m", "agent_flow", "report", str(directory)],
+            capture_output=True, text=True, env=env, timeout=5,
+        )
+
+    def assert_report(self, expected):
+        result = self.report(self.run_dir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(result.stdout, json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n")
+
+    def test_latest_durable_state_usage_and_record_counts(self):
+        running = self.store.record(replace(self.initial, status="running"), "dispatch")
+        latest = replace(running, status="failed", unit_statuses={"first": "failed", "second": "passed"})
+        with patch.object(self.store, "_write_snapshot", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.store.record(latest, "finished")
+        snapshot = self.store.state_path.read_bytes()
+        journal = self.store.event_path.read_bytes()
+        self.assertEqual(self.store.inspect().status, "failed")
+
+        for name, usage in (
+            ("attempt-first-1", {"input_tokens": 10, "cached_input_tokens": 3, "output_tokens": 4}),
+            ("attempt-first-2", {"input_tokens": 7, "output_tokens": 2, "reasoning_output_tokens": 1}),
+            ("attempt-second-1", {}),
+        ):
+            attempt = self.run_dir / name
+            attempt.mkdir()
+            (attempt / "usage.json").write_text(json.dumps(usage), encoding="utf-8")
+        (self.run_dir / "attempt-no-usage").mkdir()
+        (self.run_dir / "usage.json").write_text('{"input_tokens":999}', encoding="utf-8")
+        nested = self.run_dir / "other" / "attempt-nested"
+        nested.mkdir(parents=True)
+        (nested / "usage.json").write_text('{"input_tokens":999}', encoding="utf-8")
+        (self.run_dir / "attempt-file").write_text("not a directory", encoding="utf-8")
+
+        records = Records(self.run_dir / "records.sqlite")
+        records.add("observation", "one", {"value": 1})
+        records.add("observation", "two", {"value": 2})
+        records.add("decision", "one", {"value": 3})
+        self.assert_report({
+            "status": "failed", "unit_statuses": {"first": "failed", "second": "passed"},
+            "token_totals": {"input_tokens": 17, "cached_input_tokens": 3,
+                             "output_tokens": 6, "reasoning_output_tokens": 1},
+            "record_counts": {"observation": 2, "decision": 1},
+        })
+        self.assertEqual(self.store.state_path.read_bytes(), snapshot)
+        self.assertEqual(self.store.event_path.read_bytes(), journal)
+
+    def test_missing_usage_and_database_remain_absent(self):
+        (self.run_dir / "attempt-1").mkdir()
+        database = self.run_dir / "records.sqlite"
+        self.assertFalse(database.exists())
+        self.assert_report({
+            "status": self.initial.status, "unit_statuses": self.initial.unit_statuses,
+            "token_totals": {"input_tokens": 0, "cached_input_tokens": 0,
+                             "output_tokens": 0, "reasoning_output_tokens": 0},
+            "record_counts": {},
+        })
+        self.assertFalse(database.exists())
+
+    def test_missing_run_returns_cli_error(self):
+        missing = self.root / "missing"
+        result = self.report(missing)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("agent-flow:", result.stderr)
+        self.assertFalse(missing.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
