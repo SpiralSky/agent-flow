@@ -46,6 +46,21 @@ each unit attempt, including retries. Both are rounded to two decimal places.
 
 `diff RUN_DIR` shows a Git diff stat from the pinned base to the accepted integration commit; add `--patch` to show the patch. The command is read-only.
 
+`agent-flow apply <run-dir> [--repo <target>] [--dry-run]` applies a passed run's
+accepted commit to a clean target Git working tree by fast-forward. `run_dir` is
+the path to the run directory; `--repo` specifies the target path and defaults
+to `settings['repo']` in `run_dir / 'run_config.json'`. The `--dry-run` flag
+previews the result without changing the target. A non-passed run, dirty target,
+or target that cannot fast-forward is refused with an explanation on stderr and
+exit code 2. If the target already matches the accepted commit, the command exits
+0 with `already_applied: true` and leaves the target unchanged.
+
+On success, stdout contains compact, sorted JSON: `applied` is true unless this
+is a dry run (including when already applied), `dry_run` records whether the flag
+was set, `already_applied` indicates whether the target already matched, `repo`
+is the resolved target path, `before` is its original HEAD commit, and `after`
+is the accepted commit (the proposed HEAD for a dry run).
+
 `status` prints the current durable run status, counts of units by status, combined
 worker and planner token totals, and the number of pending approvals. A run
 without durable state reports `planning`. Pass `--records-db PATH` when using
