@@ -8,8 +8,9 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
+from agent_flow.approvals import Approvals
 from agent_flow.cli import main
-from agent_flow.records import Records
+from agent_flow.records import Records, stable_id
 from agent_flow.schema import Goal, PlanManifest, RunState, TaskUnit
 from agent_flow.state import StateStore
 from test_schema import manifest
@@ -71,6 +72,44 @@ class CLITests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(json.loads(result.stdout)["valid"])
+
+    def test_approval_commands_persist_decisions_and_validate_arguments(self):
+        approvals = Approvals(self.repo / "approvals.sqlite")
+        details = dict(scope="local", reason="needs consent", rule="R8", actor="worker")
+        for request_id in ("allow-request", "deny-request"):
+            approvals.request(request_id, **details)
+
+        def invoke(*args):
+            return subprocess.run(
+                [sys.executable, "-m", "agent_flow", *map(str, args)],
+                capture_output=True, text=True, cwd=self.repo, timeout=5,
+                env={**os.environ, "PYTHONPATH": str(Path.cwd() / "src")},
+            )
+
+        listed = invoke("approvals", self.repo)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(json.loads(listed.stdout), list(approvals.requests()))
+        self.assertEqual({item["request_id"] for item in json.loads(listed.stdout)},
+                         {"allow-request", "deny-request"})
+        for request_id, flag, allow in (("allow-request", "--allow", True),
+                                        ("deny-request", "--deny", False)):
+            with self.subTest(flag=flag):
+                result = invoke("approve", self.repo, request_id, flag, "--actor", "user")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), stable_id("response", request_id))
+                restarted = Approvals(self.repo / "approvals.sqlite")
+                response = restarted.store.get(stable_id("response", request_id))
+                self.assertEqual((response["request_id"], response["allow"], response["actor"],
+                                  response["rule"]), (request_id, allow, "user", "R8"))
+                self.assertEqual(restarted.decide(request_id).action, "allow" if allow else "hold")
+
+        for flags in (("--actor", "user"), ("--allow", "--deny", "--actor", "user"),
+                      ("--allow",)):
+            with self.subTest(flags=flags):
+                result = invoke("approve", self.repo, "allow-request", *flags)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("error:", result.stderr)
 
     def test_validate_manifest(self):
         result = self.cli("validate-manifest", self.manifest)

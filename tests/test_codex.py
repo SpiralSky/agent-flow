@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_flow.codex import CodexConfig, CodexProcesses, codex_planner
+from agent_flow.codex import CodexConfig, CodexProcesses, _planner_prompt, codex_planner
 from agent_flow.manager import run_goal
 from agent_flow.records import Decision
 from agent_flow.runner import Limits, Verification
@@ -123,6 +123,12 @@ class CodexTests(unittest.TestCase):
         self.config = CodexConfig(auth_source=self.host, extra_args=("--worker-test",),
                                   launcher_path=os.pathsep.join((str(bin_dir), os.defpath)))
         self.goal = Goal("codex-test", "Update value", ("value returns 42",))
+
+    def test_planner_prompt_requires_dependencies_for_verifying_units(self):
+        prompt = _planner_prompt(self.goal, Decision(DecisionPolicy("balanced"), (), ()))
+        self.assertIn(
+            "Any documentation or test unit that verifies a newly added CLI command or "
+            "symbol must list the implementing unit's ID in depends_on.", prompt)
 
     def run_worker(self, objective, *, config=None, tool_seconds=2,
                    model="worker-model", effort="medium"):
