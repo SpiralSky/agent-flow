@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -45,7 +46,7 @@ def _exported_ids(content: str) -> set[str]:
     return ids
 
 
-def export_pending_approvals(run_dir: Path, queue_file: Path) -> dict[str, object]:
+def export_pending_approvals(run_dir: Path, queue_file: Path, *, notify_cmd=None) -> dict[str, object]:
     """Append unanswered requests, serialized across cooperating exporters."""
     run_dir, queue_file = Path(run_dir), Path(queue_file)
     queue_file.parent.mkdir(parents=True, exist_ok=True)
@@ -58,6 +59,7 @@ def export_pending_approvals(run_dir: Path, queue_file: Path) -> dict[str, objec
                    else "# Pending Agent-Flow Approvals\n")
         ids = _exported_ids(content)
         entries = []
+        exported = []
         for request in pending:
             approval_id = str(request["request_id"])
             if approval_id in ids:
@@ -65,6 +67,8 @@ def export_pending_approvals(run_dir: Path, queue_file: Path) -> dict[str, objec
             entries.append(format_approval_entry({"approval_id": approval_id,
                                                   "kind": request["scope"],
                                                   "prompt": request["reason"]}, run_dir))
+            exported.append({"approval_id": approval_id, "kind": request["scope"],
+                             "prompt": request["reason"]})
             ids.add(approval_id)
         if entries:
             if content and not content.endswith("\n"):
@@ -81,5 +85,23 @@ def export_pending_approvals(run_dir: Path, queue_file: Path) -> dict[str, objec
             finally:
                 if temp_name is not None and os.path.exists(temp_name):
                     os.unlink(temp_name)
-    return {"pending_count": len(pending), "exported_count": len(entries),
-            "skipped_count": len(pending) - len(entries), "queue_file": str(queue_file)}
+    result = {"pending_count": len(pending), "exported_count": len(entries),
+              "skipped_count": len(pending) - len(entries), "queue_file": str(queue_file)}
+    if notify_cmd is not None:
+        notification = {"status": "skipped"}
+        if exported:
+            try:
+                args = shlex.split(notify_cmd)
+                if not args:
+                    raise ValueError("notification command is empty")
+                completed = subprocess.run(args, input=json.dumps({"approvals": exported}),
+                                           text=True, capture_output=True, timeout=10,
+                                           check=False)
+                notification = {"status": "success" if completed.returncode == 0 else "nonzero_exit",
+                                "returncode": completed.returncode}
+            except subprocess.TimeoutExpired:
+                notification = {"status": "timeout"}
+            except (OSError, ValueError, TypeError) as exc:
+                notification = {"status": "error", "error": str(exc)}
+        result["notification"] = notification
+    return result
