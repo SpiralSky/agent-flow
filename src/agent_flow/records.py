@@ -61,9 +61,37 @@ class Records:
             return tuple((key, json.loads(value)) for key, value in rows)
 
     def ingest_journal(self, store):
-        return self.add_many("journal", (
-            ((event.run_id, event.sequence), event.to_dict()) for event in store.events()
+        events = tuple(store.events())
+        ids = self.add_many("journal", (
+            ((event.run_id, event.sequence), event.to_dict()) for event in events
         ))
+        stopped = set()
+        for event, record_id in zip(events, ids):
+            attempt = (event.unit_id, event.data.get("attempt_id"))
+            if event.event == "stop_intent":
+                stopped.add(attempt)
+            elif event.event == "worker_failure" and attempt in stopped:
+                continue
+            elif event.event not in {"worker_failure", "final_acceptance_failed",
+                                     "final_acceptance", "no_candidate_passed",
+                                     "integration_blocked", "r8_contract_blocked",
+                                     "invalid_write", "missing_eta", "admission_blocked"}:
+                continue
+            if event.event == "final_acceptance" and event.data.get("passed") is not False:
+                continue
+            if event.event == "admission_blocked" and (event.state_after is None or
+                    event.state_after.unit_statuses.get(event.unit_id) != "failed"):
+                continue
+            reason = event.data.get("reason") or event.data.get("evidence") or event.event
+            eta_timeout = event.event == "stop_intent" and reason == "ETA deadline exceeded"
+            entry = InferenceEntry(stable_id("failure", (event.run_id, event.sequence)),
+                                   f"Run {event.run_id} observed {reason}", (record_id,),
+                                   event.timestamp, 0.5)
+            signals = ({tradeoff: {"eta_multiplier": 1.75}
+                        for tradeoff in ("fast", "balanced", "cheap")}
+                       if eta_timeout else {})
+            self.revise(entry, signals=signals)
+        return ids
 
     def ingest_optimizer(self, evaluation_id, before, after):
         return self.add_many("optimizer", (

@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 from agent_flow.records import Records, ShadowEvaluation
-from agent_flow.schema import Goal, InferenceEntry, RunState, ValidationError
+from agent_flow.schema import Goal, InferenceEntry, RunState, TelemetryRecord, ValidationError
 from agent_flow.state import StateStore
 
 
@@ -26,6 +26,51 @@ class RecordsTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             self.records.ingest_optimizer("eval", {"seconds": 4}, {"seconds": 2})
         self.assertEqual(self.records.get(after), {"seconds": 3})
+
+    def test_failure_history_and_timeout_retry_are_replay_safe(self):
+        class Journal:
+            def __init__(self, events):
+                self.values = events
+
+            def events(self):
+                return iter(self.values)
+
+        def event(run, sequence, name, data, unit="unit"):
+            return TelemetryRecord(run, sequence, f"2026-01-01T00:00:0{sequence}+00:00",
+                                   name, unit, data)
+
+        journal = Journal([
+            event("retry", 1, "stop_intent", {"attempt_id": "a", "reason": "ETA deadline exceeded"}),
+            event("retry", 2, "worker_failure", {"attempt_id": "a", "reason": "ETA deadline exceeded"}),
+            event("retry", 3, "candidate_ready", {"attempt_id": "b"}),
+            event("retry", 4, "final_acceptance", {"passed": True}, None),
+        ])
+        ids = self.records.ingest_journal(journal)
+        self.assertEqual(ids, self.records.ingest_journal(journal))
+        inference, = self.records.inferences(as_of="2026-01-01T00:00:05+00:00")
+        self.assertEqual(inference.entry.record_ids, (ids[0],))
+        self.assertEqual(inference.entry.updated_at, journal.values[0].timestamp)
+        for tradeoff in ("fast", "balanced", "cheap"):
+            _, decision = self.records.decide(Goal("g", "work", tradeoff=tradeoff),
+                                              as_of="2026-01-01T00:00:05+00:00")
+            self.assertEqual(decision.policy.eta_multiplier, 1.75)
+            self.assertEqual(decision.inference_ids, (inference.revision_id,))
+
+        failure = Journal([event("failed", 1, "worker_failure", {"attempt_id": "x", "reason": "exit 1"}),
+                           event("failed", 2, "final_acceptance", {"passed": False}, None)])
+        failure_ids = self.records.ingest_journal(failure)
+        self.records.ingest_journal(failure)
+        entries = self.records.items("inference")
+        self.assertEqual(len(entries), 3)
+        self.assertEqual({tuple(item["entry"]["record_ids"]) for _, item in entries},
+                         {(ids[0],), (failure_ids[0],), (failure_ids[1],)})
+
+        clean = Records(self.root / "clean.sqlite")
+        clean.ingest_journal(Journal([event("clean", 1, "final_acceptance", {"passed": True}, None)]))
+        self.assertEqual(clean.items("inference"), ())
+        _, decision = clean.decide(Goal("g", "work"), as_of="2026-01-01T00:00:05+00:00")
+        self.assertEqual(decision.policy.eta_multiplier, 1.5)
+        self.assertEqual(decision.inference_ids, ())
 
     def test_cited_revisions_contradiction_decay_and_policy(self):
         records = self.records
