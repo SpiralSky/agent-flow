@@ -49,7 +49,7 @@ def _run(args):
         if not separator or not key:
             raise ValidationError("--env must be KEY=VAL with a non-empty key")
         extra_env[key] = value
-    args.extra_env = extra_env
+    args.extra_env = extra_env or None
     repo = args.repo.expanduser().resolve(strict=True)
     directory = args.run_dir.expanduser().resolve()
     objective = (args.goal_file.expanduser().read_text(encoding="utf-8").rstrip("\n")
@@ -112,10 +112,14 @@ def _execute(args, repo, directory, run_id, goal, manifest):
         atomic_json(directory / "run_config.json", settings)
 
     def verify(checkout, _):
-        result = subprocess.run(args.verify_cmd, cwd=checkout, shell=True,
+        try:
+            result = subprocess.run(args.verify_cmd, cwd=checkout, shell=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 encoding="utf-8", errors="replace",
-                                env={**os.environ, **args.extra_env})
+                                env={**os.environ, **(args.extra_env or {})},
+                                timeout=args.tool_timeout)
+        except subprocess.TimeoutExpired as exc:
+            return Verification(False, f"Verification timed out after {exc.timeout} seconds")
         return Verification(result.returncode == 0, result.stdout)
 
     managed = run_goal(repo, directory, run_id, goal, planner=planner,
@@ -145,7 +149,7 @@ def _resume(args):
         if name in ("codex_bin", "auth_source", "records_db") and value is not None:
             value = Path(value)
         setattr(args, name, value)
-    args.extra_env = settings.get("extra_env", {})
+    args.extra_env = settings.get("extra_env") or None
     repo = Path(settings["repo"]).expanduser().resolve(strict=True)
     return _execute(args, repo, directory, settings["run_id"], manifest.goal, manifest)
 

@@ -267,10 +267,14 @@ class CLITests(unittest.TestCase):
             self.assertEqual(self.cli("resume", run_dir).returncode, 0)
             self.assertEqual(run.call_args.kwargs["extra_env"], settings["extra_env"])
             self.assertTrue(run.call_args.kwargs["verify"](repo, None).passed)
-            del settings["extra_env"]
-            (run_dir / "run_config.json").write_text(json.dumps(settings))
-            self.assertEqual(self.cli("resume", run_dir).returncode, 0)
-            self.assertEqual(run.call_args.kwargs["extra_env"], {})
+            for legacy in (None, {}, "absent"):
+                if legacy == "absent":
+                    settings.pop("extra_env", None)
+                else:
+                    settings["extra_env"] = legacy
+                (run_dir / "run_config.json").write_text(json.dumps(settings))
+                self.assertEqual(self.cli("resume", run_dir).returncode, 0)
+                self.assertIsNone(run.call_args.kwargs["extra_env"])
         for invalid in ("BAD", "=value"):
             result = self.invoke_run([*args, "--env", invalid], "true")
             self.assertEqual(result.returncode, 2)
@@ -630,12 +634,13 @@ class CLITests(unittest.TestCase):
             "tool_timeout": 12, "codex_bin": str((self.repo / "fake-codex").resolve()),
             "auth_source": str(auth.resolve()), "records_db": None,
             "model": "worker-fixture", "effort": "medium",
-            "planner_model": "planner-fixture", "planner_effort": "high", "extra_env": {},
+            "planner_model": "planner-fixture", "planner_effort": "high", "extra_env": None,
         })
         self.assertNotIn("secret-fixture", settings_text)
         manifest_bytes = (run_dir / "manifest.json").read_bytes()
         with patch("agent_flow.cli.codex_planner", side_effect=AssertionError("planner called")):
-            resumed = self.cli("resume", run_dir)
+            resumed = self.cli("resume", run_dir, "--tool-timeout", "15",
+                               "--model", "new-model", "--effort", "high")
         self.check_run(resumed, repo, run_dir, "value.py", updated, passed=True)
         self.assertEqual((run_dir / "manifest.json").read_bytes(), manifest_bytes)
 
@@ -868,6 +873,15 @@ class CLITests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 run_goal.assert_called_once()
                 self.assertEqual(run_goal.call_args.kwargs["limits"].tool_seconds, expected)
+                self.assertIsNone(run_goal.call_args.kwargs["extra_env"])
+
+    def test_verification_timeout_reports_failure(self):
+        repo, run_dir, args = self.run_command("value.py", "def value(): return 0\n", "def value(): return 42\n")
+        result = self.invoke_run([*args, "--tool-timeout", "0.5"], "sleep 2")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        journal = Records(run_dir / "records.sqlite").items("journal")
+        self.assertTrue(any("timed out" in (entry["data"].get("evidence") or "")
+                            for _, entry in journal))
 
     def test_run_rejects_invalid_tool_timeout_before_dispatch(self):
         _, _, args = self.run_command("Main.java", "class Main {}\n", "", frozen=True)
