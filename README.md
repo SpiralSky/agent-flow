@@ -137,6 +137,24 @@ the commit in the separate integration repository.
 `--tool-timeout SECONDS` sets the maximum time for a tool call; it must be a
 positive finite number and defaults to 180 seconds.
 
+Repeat `--env KEY=VAL` to override environment variables for verification in
+both worker and integration checkouts. Each item must contain `=` and a
+non-empty key; the value may be empty. An invalid item exits with code 2. For
+example, when verifying a different Python repository with its own environment:
+
+```bash
+agent-flow run --repo /path/to/project --run-dir /path/to/private/run \
+  --goal 'Update the package' --acceptance 'Tests pass' \
+  --verify-cmd 'python -m pytest' \
+  --env 'PATH=/path/to/project/.venv/bin:/usr/bin:/bin' \
+  --env 'VIRTUAL_ENV=/path/to/project/.venv' \
+  --env 'PYTHONPATH=/path/to/project/src'
+```
+
+Use paths appropriate to the target repository and its verification command.
+The `extra_env` mapping is persisted in `run_config.json` and restored by
+`agent-flow resume`.
+
 To resume a saved run:
 
 ```bash
@@ -174,6 +192,79 @@ The planner inspects a temporary snapshot of committed `HEAD` in a read-only
 sandbox. Use a frozen `PlanManifest` when you already have a plan. Declare
 `contracts` only for Python files. The adapter copies only the explicitly
 supplied auth file.
+
+## Batch and backlog
+
+`agent-flow batch SPEC` runs independent items concurrently. `SPEC` is a path
+to a JSON list; relative `repo`, `run_dir`, and `goal_file` paths are resolved
+against the spec's directory. Each item requires `run_id`, `repo`, `run_dir`,
+`goal_file`, a non-empty `acceptance` list, and `verify_cmd`. It may also set
+`model`, `effort`, `planner_model`, `planner_effort`, and `tradeoff`.
+
+For example, `batch.json` can contain:
+
+```json
+[
+  {
+    "run_id": "project-a",
+    "repo": "project-a",
+    "run_dir": "runs/project-a",
+    "goal_file": "goals/project-a.txt",
+    "acceptance": ["Tests pass"],
+    "verify_cmd": "python3 -m unittest"
+  }
+]
+```
+
+```bash
+agent-flow batch batch.json --max-parallel 2 --records-db /path/to/records.sqlite
+```
+
+`--max-parallel` is an integer of at least 1 and defaults to 2. Optional
+`--records-db PATH`, `--auth-source PATH`, and `--codex-bin STRING` are passed
+to the runs. The command prints a JSON result to stdout and exits 0 if all
+items passed, 1 otherwise, or 2 on validation error.
+
+`agent-flow backlog SPEC` runs goals sequentially in the current working
+directory, which must be the target repository. It places run directories at
+`SPEC.runs/<run_id>`: for example, `backlog.json.runs/first` beside
+`backlog.json`. A previously passed run is skipped. By default execution stops
+on failure; `--continue-on-failure` sets `stop_on_failure` to false. The
+`--auto-apply` flag applies each successful run to the repository before the
+next goal. Both flags are boolean switches (`store_true`). Optional
+`--records-db PATH`, `--auth-source PATH`, and `--codex-bin STRING` are passed
+to the runs.
+
+For example, `backlog.json` can contain:
+
+```json
+[
+  {
+    "run_id": "first",
+    "goal": "Add a greeting helper",
+    "acceptance": ["The greeting tests pass"],
+    "verify_cmd": "python3 -m unittest"
+  },
+  {
+    "run_id": "second",
+    "goal": "Document the greeting helper",
+    "acceptance": ["The documentation describes the helper"],
+    "verify_cmd": "python3 -m unittest"
+  }
+]
+```
+
+```bash
+cd /path/to/project
+agent-flow backlog backlog.json --auto-apply --continue-on-failure
+```
+
+Backlog items can also set `model`, `effort`, `planner_model`,
+`planner_effort`, and `tradeoff`. The command prints a JSON result to stdout
+and exits 0 if all goals passed (including previously passed goals), 1
+otherwise, or 2 on validation error. The standalone module entry points
+`python3 -m agent_flow.batch` and `python3 -m agent_flow.backlog` remain
+available; their argument conventions differ from the unified commands.
 
 ## Example manifest
 
