@@ -23,6 +23,7 @@ python3 -m agent_flow approve .agent-flow/run REQUEST_ID --allow --actor alice
 python3 -m agent_flow approve .agent-flow/run REQUEST_ID --deny --actor alice
 python3 -m agent_flow check-host
 python3 -m unittest discover -s tests -v
+python3 tests/run_tests.py  # Fast parallel test runner
 ```
 
 Each command emits JSON on stdout. Exit code 0 indicates a successful command,
