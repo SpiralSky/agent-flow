@@ -390,6 +390,30 @@ class CLITests(unittest.TestCase):
             self.assertEqual(default.returncode, 0, default.stderr)
             self.assertEqual(json.loads(default.stdout)["record_counts"], {})
 
+    def test_history_command(self):
+        database = self.repo / "history.sqlite"
+        store = StateStore(self.repo / "history-run" / "state.json")
+        state = store.initialize(RunState("history-run", "goal", {"one": "pending"}))
+        store.record(state, "launch_intent", data={"attempt_id": "attempt-one"})
+        Records(database).ingest_journal(store)
+        result = self.cli("history", database)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        expected = {"total_runs": 1, "runs": [
+            {"run_id": "history-run", "status": "pending", "unit_count": 1,
+             "attempt_count": 1, "failure_reasons": []}],
+            "counts_by_status": {"pending": 1}, "top_failure_reasons": []}
+        self.assertEqual(result.stdout, json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n")
+
+        missing = self.repo / "missing" / "history.sqlite"
+        result = self.cli("history", missing)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("agent-flow:", result.stderr)
+        self.assertIn(str(missing), result.stderr)
+        self.assertFalse(missing.exists())
+        self.assertFalse(missing.parent.exists())
+
     def test_records_missing_database_does_not_create_file(self):
         missing = self.repo / "missing" / "records.sqlite"
         result = self.cli("records", missing)
