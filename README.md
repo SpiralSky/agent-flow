@@ -241,10 +241,15 @@ agent-flow batch batch.json --max-parallel 2 --records-db /path/to/records.sqlit
 to the runs. The command prints a JSON result to stdout and exits 0 if all
 items passed, 1 otherwise, or 2 on validation error.
 
-`agent-flow backlog SPEC` runs goals sequentially in the current working
-directory, which must be the target repository. It places run directories at
-`SPEC.runs/<run_id>`: for example, `backlog.json.runs/first` beside
-`backlog.json`. A previously passed run is skipped. By default execution stops
+`agent-flow backlog SPEC [--repo PATH] [--work-dir PATH]` runs goals sequentially.
+`--repo` selects the target repository and defaults to `Path.cwd()` (the current
+working directory). `--work-dir` selects the directory for run artifacts and
+defaults to `spec.with_name(spec.name + '.runs')`, beside the spec. Without
+`--work-dir`, run directories are `SPEC.runs/<run_id>` and the progress snapshot
+is `SPEC.runs/backlog_state.json`; for example, `backlog.json.runs/first` and
+`backlog.json.runs/backlog_state.json`. With `--work-dir PATH`, they are
+`PATH/<run_id>` and `PATH/backlog_state.json`, respectively. A previously passed
+run is skipped. By default execution stops
 on failure; `--continue-on-failure` sets `stop_on_failure` to false. The
 `--auto-apply` flag applies each successful run to the repository before the
 next goal. Both flags are boolean switches (`store_true`). Optional
@@ -252,11 +257,23 @@ next goal. Both flags are boolean switches (`store_true`). Optional
 to the runs.
 
 An overseer can read `work_dir/backlog_state.json` to monitor `run_backlog()`.
-For `agent-flow backlog SPEC`, this is `SPEC.runs/backlog_state.json` beside
-the spec (for example, `backlog.json.runs/backlog_state.json`). For the
-standalone `python3 -m agent_flow.backlog` entry point, it is
+For the standalone `python3 -m agent_flow.backlog` entry point, it is
 `<work-dir>/backlog_state.json`, under the directory supplied with
 `--work-dir`.
+
+To read backlog progress through the CLI, point `status` at the work directory:
+
+```bash
+agent-flow status backlog.json.runs
+# Or, when using --work-dir /path/to/runs:
+agent-flow status /path/to/runs
+```
+
+When `<dir>/backlog_state.json` exists and `<dir>/state.json` does not,
+`agent-flow status <dir>` prints the backlog snapshot. If `state.json` exists,
+ordinary run status takes precedence, even if a backlog snapshot also exists.
+If neither file exists, status follows the ordinary run status path. Status is
+read-only.
 
 Each snapshot is a complete JSON file written to a temporary file in the same
 directory and atomically replaced at the destination. The overseer can reread
