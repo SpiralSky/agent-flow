@@ -16,6 +16,10 @@ export PYTHONPATH=src
 python3 -m agent_flow validate-manifest plan.json
 python3 -m agent_flow check-contracts . plan.json
 python3 -m agent_flow inspect-state .agent-flow/run/state.json
+python3 -m agent_flow report .agent-flow/run
+python3 -m agent_flow approvals .agent-flow/run
+python3 -m agent_flow approve .agent-flow/run REQUEST_ID --allow --actor alice
+python3 -m agent_flow approve .agent-flow/run REQUEST_ID --deny --actor alice
 python3 -m agent_flow check-host
 python3 -m unittest discover -s tests -v
 ```
@@ -25,6 +29,13 @@ Each command emits JSON on stdout. Exit code 0 indicates a successful command,
 input or an operational error. Write overlaps are reported by
 `validate-manifest` for scheduling.
 `check-host` reports the live 0.5 and 4 GiB default thresholds per worker.
+
+`report` prints a JSON run summary containing the latest status and unit
+statuses, token totals across attempts, and record counts by kind. `approvals`
+prints the JSON list of requests persisted in `<run-dir>/approvals.sqlite`;
+use a request's `request_id` with `approve` to respond. Specify exactly one of
+the mutually exclusive `--allow` and `--deny` flags and provide the required
+`--actor`. A successful response prints its response ID as a JSON string.
 
 ## Run with Codex
 
