@@ -290,6 +290,7 @@ def main(argv: list[str] | None = None) -> int:
     notify = commands.add_parser("notify", help="export pending approvals to a queue")
     notify.add_argument("run_dir", type=Path)
     notify.add_argument("--queue-file", type=Path, required=True)
+    notify.add_argument("--notify-cmd")
     approve = commands.add_parser("approve", help="respond to an approval request")
     approve.add_argument("run_dir", type=Path)
     approve.add_argument("request_id")
@@ -314,6 +315,7 @@ def main(argv: list[str] | None = None) -> int:
     backlog.add_argument("--auth-source", type=Path)
     backlog.add_argument("--codex-bin")
     backlog.add_argument("--notify-queue", type=Path)
+    backlog.add_argument("--notify-cmd")
     run = commands.add_parser("run", help="plan, execute, and verify a goal with Codex")
     run.add_argument("--env", action="append", default=[], metavar="KEY=VAL")
     run.add_argument("--repo", required=True, type=Path)
@@ -362,7 +364,8 @@ def main(argv: list[str] | None = None) -> int:
                                      load_backlog(args.spec), auto_apply=args.auto_apply,
                                      stop_on_failure=not args.continue_on_failure,
                                      records_db=args.records_db, auth_source=args.auth_source,
-                                     codex_bin=args.codex_bin, notify_queue=args.notify_queue)
+                                     codex_bin=args.codex_bin, notify_queue=args.notify_queue,
+                                     notify_cmd=args.notify_cmd)
                 print(json.dumps(result, sort_keys=True, separators=(",", ":")))
                 return int(result["status"] != "passed")
             case "run":
@@ -424,7 +427,7 @@ def main(argv: list[str] | None = None) -> int:
             case "notify":
                 if not args.run_dir.is_dir():
                     raise ValueError(f"run directory does not exist: {args.run_dir}")
-                result = export_pending_approvals(args.run_dir, args.queue_file)
+                result = export_pending_approvals(args.run_dir, args.queue_file, notify_cmd=args.notify_cmd)
             case "approve":
                 result = Approvals(args.run_dir / "approvals.sqlite").respond(
                     args.request_id, allow=args.allow, actor=args.actor)

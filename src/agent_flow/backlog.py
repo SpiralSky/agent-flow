@@ -83,6 +83,7 @@ def run_backlog(repo: Path, work_dir: Path, goals: tuple[BacklogGoal, ...], *,
                 auto_apply: bool = False, stop_on_failure: bool = True,
                 records_db: Path | None = None, auth_source: Path | None = None,
                 codex_bin: Path | None = None, notify_queue: Path | None = None,
+                notify_cmd: str | None = None,
                 execute_goal=None, apply_goal=None) -> dict:
     """Run goals and publish progress in ``work_dir/backlog_state.json``.
 
@@ -156,7 +157,11 @@ def run_backlog(repo: Path, work_dir: Path, goals: tuple[BacklogGoal, ...], *,
                     outcome = execute_goal(item, repo, run_dir)
                 finally:
                     if notify_queue is not None:
-                        export_pending_approvals(run_dir, notify_queue)
+                        if notify_cmd is None:
+                            export_pending_approvals(run_dir, notify_queue)
+                        else:
+                            exported = export_pending_approvals(run_dir, notify_queue, notify_cmd=notify_cmd)
+                            result['notification'] = exported['notification']
                 status = outcome.get('status') if isinstance(outcome, dict) else outcome
                 if status != 'passed':
                     raise RuntimeError(f'goal did not pass: {status}')
@@ -187,6 +192,7 @@ def main(argv=None) -> int:
     parser.add_argument('--auth-source', type=Path)
     parser.add_argument('--codex-bin', type=Path)
     parser.add_argument('--notify-queue', type=Path)
+    parser.add_argument('--notify-cmd')
     args = parser.parse_args(argv)
     try:
         goals = load_backlog(args.backlog)
@@ -196,7 +202,7 @@ def main(argv=None) -> int:
     result = run_backlog(args.repo, args.work_dir, goals, auto_apply=args.auto_apply,
                          stop_on_failure=not args.continue_on_failure, records_db=args.records_db,
                          auth_source=args.auth_source, codex_bin=args.codex_bin,
-                         notify_queue=args.notify_queue)
+                         notify_queue=args.notify_queue, notify_cmd=args.notify_cmd)
     print(json.dumps(result, sort_keys=True, separators=(',', ':')))
     return int(result['status'] != 'passed')
 

@@ -85,8 +85,46 @@ class BacklogTests(unittest.TestCase):
         with patch('agent_flow.backlog.run_backlog', return_value={'status': 'passed'}) as run, \
                 redirect_stdout(io.StringIO()):
             self.assertEqual(main(['--repo', str(self.root), '--work-dir', str(self.root),
-                                   '--backlog', str(self.path), '--notify-queue', str(queue)]), 0)
+                                   '--backlog', str(self.path), '--notify-queue', str(queue),
+                                   '--notify-cmd', 'adapter --send']), 0)
         self.assertEqual(run.call_args.kwargs['notify_queue'], queue)
+        self.assertEqual(run.call_args.kwargs['notify_cmd'], 'adapter --send')
+
+    def test_adapter_delivery_deduplication_and_failures(self):
+        work = self.root / 'work'
+        queue = self.root / 'selected.md'
+        calls = []
+        def execute(item, repo, run):
+            calls.append(item.run_id)
+            run.mkdir(parents=True, exist_ok=True)
+            approvals = Approvals(run / 'approvals.sqlite')
+            if not approvals.summarize_pending():
+                approvals.request(item.run_id, scope='local', reason='consent', rule='R8', actor='worker')
+            return 'passed'
+        adapter = 'adapter --send'
+        with patch('agent_flow.notify.subprocess.run', side_effect=[
+                subprocess.CompletedProcess([], 7, '', ''),
+                subprocess.TimeoutExpired('adapter', 10),
+                subprocess.CompletedProcess([], 0, '', '')]) as command:
+            result = run_backlog(self.root, work, self.goals, notify_queue=queue,
+                                 notify_cmd=adapter, auto_apply=True, execute_goal=execute,
+                                 apply_goal=lambda *args: True)
+        self.assertEqual(calls, ['a', 'b', 'c'])
+        self.assertEqual(result['status'], 'passed')
+        self.assertTrue(all(r['applied'] for r in result['results']))
+        self.assertEqual([r['notification']['status'] for r in result['results']],
+                         ['nonzero_exit', 'timeout', 'success'])
+        for call, goal in zip(command.call_args_list, self.goals):
+            self.assertEqual([a['approval_id'] for a in json.loads(call.kwargs['input'])['approvals']],
+                             [goal.run_id])
+            self.assertEqual(call.kwargs['timeout'], 10)
+        self.assertEqual(json.loads((work / 'backlog_state.json').read_text())['results'], result['results'])
+        self.assertEqual(queue.read_text().count('- approval_id:'), 3)
+        with patch('agent_flow.notify.subprocess.run') as command:
+            again = run_backlog(self.root, work, self.goals, notify_queue=queue,
+                                notify_cmd=adapter, execute_goal=execute)
+        command.assert_not_called()
+        self.assertEqual([r['notification']['status'] for r in again['results']], ['skipped'] * 3)
 
     def test_sequential_and_apply(self):
         calls = []
