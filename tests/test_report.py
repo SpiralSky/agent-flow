@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_flow.approvals import Approvals
-from agent_flow.report import format_digest, eta_multiplier, calibrate_eta, run_status, summarize_history, summarize_run
+from agent_flow.report import format_digest, eta_multiplier, calibrate_eta, run_status, summarize_history, summarize_run, summarize_shadow
 from agent_flow.records import Records
 from agent_flow.schema import RunState, ValidationError
 from agent_flow.state import StateStore
@@ -132,6 +132,58 @@ class ReportTests(unittest.TestCase):
             "record_counts": {},
         })
         self.assertFalse(database.exists())
+
+    def test_shadow_empty_missing_and_read_only(self):
+        database = self.root / "shadow.sqlite"
+        Records(database)
+        before = database.read_bytes()
+        self.assertEqual(summarize_shadow(database), {
+            "optimizer_comparisons": [], "uncorrelated_optimizer": [],
+            "shadow_candidates": [], "promotion_ready": False})
+        self.assertEqual(database.read_bytes(), before)
+        missing = self.root / "absent" / "records.sqlite"
+        with self.assertRaises(ValidationError):
+            summarize_shadow(missing)
+        self.assertFalse(missing.parent.exists())
+
+    def test_shadow_evidence_and_optimizer_comparisons(self):
+        database = self.root / "shadow.sqlite"
+        records = Records(database)
+        intent = {"evaluation_id": "opt", "candidate": "new"}
+        intent_id = records.add("optimizer_intent", "opt", intent)
+        before_id = records.add("optimizer", ("opt", "before"), {"duration": 4})
+        records.add("optimizer", ("other", "after"),
+                    {"evaluation_id": "other", "side": "after", "status": "failed"})
+        orphan = records.add("optimizer", "orphan", {"duration": 9})
+        declarations = {name: records.declare_shadow(name, {"duration": "lower"}, minimum_samples=2)
+                        for name in ("promoted", "dropped", "pending")}
+        def add(name, result, groups):
+            payload = {"evaluation_id": name, "declaration_id": declarations[name],
+                       "result": result, "matched_run_ids": groups}
+            return records.add("shadow", payload, payload)
+        add("promoted", "shadow", [["a", "b", "c"]])
+        promoted = add("promoted", "promote", [["a", "b", "c"], ["d", "e", "f"]])
+        add("dropped", "promote", [])
+        add("dropped", "drop", [["x", "y", "z"]])
+        before = database.read_bytes()
+        report = summarize_shadow(database)
+        self.assertEqual(database.read_bytes(), before)
+        self.assertEqual(report, summarize_shadow(database))
+        json.dumps(report, allow_nan=False)
+        self.assertTrue(report["promotion_ready"])
+        comparisons = {row["evaluation_id"]: row for row in report["optimizer_comparisons"]}
+        self.assertEqual(comparisons["opt"]["intent_id"], intent_id)
+        self.assertEqual(comparisons["opt"]["before"]["record_id"], before_id)
+        self.assertIsNone(comparisons["opt"]["after"])
+        self.assertIsNone(comparisons["other"]["intent"])
+        self.assertEqual(report["uncorrelated_optimizer"][0]["record_id"], orphan)
+        candidates = {row["declaration_id"]: row for row in report["shadow_candidates"]}
+        self.assertFalse(candidates[declarations["pending"]]["promotion_ready"])
+        self.assertEqual(candidates[declarations["pending"]]["evaluations"], [])
+        self.assertFalse(candidates[declarations["dropped"]]["promotion_ready"])
+        evaluation = candidates[declarations["promoted"]]["evaluations"][-1]
+        self.assertEqual((evaluation["record_id"], evaluation["matched_group_count"],
+                          evaluation["promotion_ready"]), (promoted, 2, True))
 
     def test_history_summarizes_persisted_runs(self):
         first = self.store.record(replace(self.initial, status="running"), "launch_intent",

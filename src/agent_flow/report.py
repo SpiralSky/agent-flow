@@ -259,6 +259,74 @@ def summarize_records(db_path):
     return {"record_counts": counts, "run_ids": run_ids}
 
 
+def summarize_shadow(db_path):
+    """Summarize optimizer comparisons and recorded shadow evaluation revisions."""
+    database = Path(db_path).expanduser()
+    try:
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            rows = [(kind, key, json.loads(payload)) for kind, key, payload in db.execute(
+                "SELECT kind, id, payload FROM history WHERE kind IN "
+                "('optimizer_intent', 'optimizer', 'shadow_plan', 'shadow') ORDER BY rowid")]
+        comparisons = {}
+        plans = {}
+        evidence = []
+        sides = []
+        for kind, key, value in rows:
+            if not isinstance(value, dict):
+                raise ValueError("record payload must be an object")
+            if kind == "optimizer_intent":
+                evaluation_id = value["evaluation_id"]
+                comparisons[evaluation_id] = {"evaluation_id": evaluation_id, "intent_id": key,
+                                              "intent": value, "before": None, "after": None}
+            elif kind == "optimizer":
+                sides.append((key, value))
+            elif kind == "shadow_plan":
+                plans[key] = {"declaration_id": key, "declaration": value, "evaluations": []}
+            else:
+                evidence.append((key, value))
+        # Legacy optimizer payloads may omit identifiers; their stable record IDs
+        # still identify sides when an intent supplies the evaluation ID.
+        expected = {stable_id("optimizer", (evaluation_id, side)): (evaluation_id, side)
+                    for evaluation_id in comparisons for side in ("before", "after")}
+        uncorrelated = []
+        for key, value in sides:
+            identity = expected.get(key)
+            if identity is None and value.get("evaluation_id") is not None and value.get("side") in ("before", "after"):
+                identity = (value["evaluation_id"], value["side"])
+            if identity is None:
+                uncorrelated.append({"record_id": key, "payload": value})
+                continue
+            evaluation_id, side = identity
+            comparison = comparisons.setdefault(evaluation_id, {
+                "evaluation_id": evaluation_id, "intent_id": None, "intent": None,
+                "before": None, "after": None})
+            comparison[side] = {"record_id": key, "payload": value}
+        for key, value in evidence:
+            declaration_id = value.get("declaration_id")
+            if declaration_id is None and isinstance(value.get("evaluation_id"), str):
+                declaration_id = stable_id("shadow_plan", value["evaluation_id"])
+            plan = plans.setdefault(declaration_id, {"declaration_id": declaration_id,
+                                                       "declaration": None, "evaluations": []})
+            plan["evaluations"].append({"record_id": key, "evaluation_id": value.get("evaluation_id"),
+                                        "result": value.get("result"),
+                                        "promotion_ready": value.get("result") == "promote",
+                                        "matched_group_count": len(value.get("matched_run_ids", [])),
+                                        "payload": value})
+        candidates = []
+        for key in sorted(plans, key=lambda item: item or ""):
+            plan = plans[key]
+            # Revisions are append-only, so the last recorded result is current.
+            latest = plan["evaluations"][-1] if plan["evaluations"] else None
+            plan["promotion_ready"] = bool(latest and latest["promotion_ready"])
+            candidates.append(plan)
+        return {"optimizer_comparisons": [comparisons[key] for key in sorted(comparisons)],
+                "uncorrelated_optimizer": sorted(uncorrelated, key=lambda item: item["record_id"]),
+                "shadow_candidates": candidates,
+                "promotion_ready": any(plan["promotion_ready"] for plan in candidates)}
+    except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+        raise ValidationError(f"{database}: {exc}") from exc
+
+
 def calibrate_eta(records_db):
     """Compare launch estimates with the first valid duration for each attempt."""
     database = Path(records_db).expanduser()
