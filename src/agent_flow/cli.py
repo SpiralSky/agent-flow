@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import sqlite3
@@ -18,13 +19,23 @@ from .harness import MEMORY_KIB, check_contracts, detect_write_conflicts, mem_av
 from .manager import run_goal
 from .records import Records, stable_id
 from .report import run_status, summarize_records, summarize_run
-from .runner import Verification
+from .runner import Limits, Verification
 from .schema import Goal, PlanManifest, ValidationError, _identifier
 from .state import StateStore
 
 
 def _manifest(path: Path) -> PlanManifest:
     return PlanManifest.from_json(path.read_text(encoding="utf-8"))
+
+
+def _tool_timeout(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("tool timeout must be a positive finite number") from exc
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("tool timeout must be a positive finite number")
+    return seconds
 
 
 def _run(args):
@@ -78,6 +89,7 @@ def _run(args):
     managed = run_goal(repo, directory, run_id, goal, planner=planner,
                        processes=CodexProcesses(config), verify=verify,
                        worker_model=args.model, worker_effort=args.effort,
+                       limits=Limits(tool_seconds=args.tool_timeout),
                        records=Records(args.records_db.expanduser()) if args.records_db is not None else None)
     run = managed.run
     summary = {"status": run.state.status, "commit": run.commit,
@@ -126,6 +138,8 @@ def main(argv: list[str] | None = None) -> int:
     goal.add_argument("--goal-file", type=Path)
     run.add_argument("--acceptance", required=True, action="append")
     run.add_argument("--verify-cmd", required=True, help="shell command for acceptance verification")
+    run.add_argument("--tool-timeout", type=_tool_timeout, default=Limits().tool_seconds,
+                     metavar="SECONDS", help="maximum seconds for a tool call")
     run.add_argument("--tradeoff", choices=("fast", "balanced", "cheap"), default="balanced")
     run.add_argument("--codex-bin", type=Path)
     run.add_argument("--auth-source", type=Path)

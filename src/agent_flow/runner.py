@@ -339,7 +339,7 @@ class LocalGit:
 @dataclass(frozen=True)
 class Limits:
     heartbeat_seconds: float = 60
-    tool_seconds: float = 30
+    tool_seconds: float = 180
     repeated_failures: int = 2
     retries: int = 2
     autofixes: int = 1
