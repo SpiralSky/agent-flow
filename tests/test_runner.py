@@ -357,6 +357,50 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(len(processes.stopped), 2)
                 self.assertEqual(len(processes.attempts), 2)
 
+    def test_eta_retry_growth_is_bounded_and_reason_specific(self):
+        for reason, expected in (("ETA deadline exceeded", [1, 1.25, 1.5, 1.5]),
+                                 ("heartbeat timeout", [1, 1, 1, 1]),
+                                 ("tool timeout: verify", [1, 1, 1, 1])):
+            with self.subTest(reason=reason):
+                processes = FakeProcesses(lambda _, now: Observation(now, now, 124, evidence=reason))
+                runner = self.runner((TaskUnit("a", "work", (), eta_seconds=100),), processes,
+                                     Limits(retries=3, repeated_failures=4), path=reason.split()[0])
+                runner.run()
+                intents = [e.data for e in runner.store.events() if e.event == "launch_intent"]
+                self.assertEqual([i["eta_multiplier"] for i in intents], expected)
+                self.assertEqual([i["deadline_seconds"] for i in intents],
+                                 [runner.policy.deadline_seconds(100 * x) for x in expected])
+
+    def test_runner_requests_explicit_approval_by_default(self):
+        processes = FakeProcesses(lambda _, now: Observation(now, now, 0))
+        runner = self.runner((TaskUnit("a", "work", ()),), processes)
+        runner.approvals.preference(scope="local", action="allow", rule="auto", actor="owner")
+        data = dict(request_id="approval", scope="local", reason="consent", attempt_id="attempt")
+        runner._request(data)
+        self.assertEqual(runner.approvals.decide("approval").action, "hold")
+        data["request_id"] = "automatic"
+        runner._request(data, explicit=False)
+        self.assertEqual(runner.approvals.decide("automatic").action, "allow")
+
+    def test_low_memory_retries_recheck_and_exhaust(self):
+        for recover in (True, False):
+            with self.subTest(recover=recover):
+                self.meminfo.write_text("MemAvailable: 1 kB\n")
+                processes = FakeProcesses(lambda _, now: Observation(now, now, 0))
+                runner = self.runner((TaskUnit("a", "work", ()),), processes,
+                                     Limits(retries=2, poll_seconds=0.1), path=str(recover))
+                delays = []
+                def sleep(seconds):
+                    delays.append(seconds)
+                    processes.advance(seconds)
+                    if recover:
+                        self.meminfo.write_text("MemAvailable: 8000000 kB\n")
+                runner.sleep = sleep
+                result = runner.run()
+                self.assertEqual(result.state.status, "passed" if recover else "failed")
+                self.assertEqual(delays, [0.1] if recover else [0.1, 0.2])
+                self.assertEqual(len(processes.attempts), int(recover))
+
     def test_local_supervisor_applies_a_tool_timeout(self):
         argv = worker("""
 import json
