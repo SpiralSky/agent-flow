@@ -181,6 +181,29 @@ supplied queue path. Repeating the export skips complete approval IDs already
 present in the queue, so it does not add duplicate entries. A missing run
 directory exits 2 without creating the queue.
 
+Optionally pass an adapter command to receive newly exported approvals:
+
+```bash
+agent-flow notify .agent-flow/run --queue-file approvals.md \
+  --notify-cmd 'python3 /path/to/notify_adapter.py'
+```
+
+The command is split into arguments using shell-style quoting and executed
+without a shell. After the queue is successfully written and its lock released,
+the adapter runs once per export when `exported_count > 0`. Its stdin is a JSON
+object containing only the newly exported approvals, for example:
+
+```json
+{"approvals": [{"approval_id": "request-1", "kind": "shell", "prompt": "Run command?"}]}
+```
+
+The adapter has a 10-second timeout. The notify JSON result includes a
+`notification` object with `status`: `success`, `nonzero_exit`, `timeout`,
+`error`, or `skipped` when nothing was exported. Exit statuses include
+`returncode`; an execution error includes `error`. The queue remains the
+deduplication record: subsequent exports do not re-notify approvals already in
+the queue, even if the adapter failed or timed out.
+
 ## Run with Codex
 
 Use a clean Git checkout and a private run directory. agent-flow automatically
@@ -373,7 +396,8 @@ For example, `backlog.json` can contain:
 ```bash
 cd /path/to/project
 agent-flow backlog backlog.json --auto-apply --continue-on-failure \
-  --notify-queue /path/to/approvals.md
+  --notify-queue /path/to/approvals.md \
+  --notify-cmd 'python3 /path/to/notify_adapter.py'
 ```
 
 Backlog items can also set `model`, `effort`, `planner_model`,
@@ -381,7 +405,11 @@ Backlog items can also set `model`, `effort`, `planner_model`,
 string keys and string values; each entry is forwarded to `agent-flow run` as
 `--env KEY=VAL`, preserving the value. With `--notify-queue PATH`, pending
 approvals are exported to the Markdown queue when a goal finishes or stops with
-pending approvals. The command prints a JSON result to stdout
+pending approvals. Add `--notify-cmd` with `--notify-queue` to invoke the adapter
+under the same rules described above; `--notify-cmd` alone does not export or
+notify. Each executed goal's `notification` status appears in its entry in the
+JSON result's `results` array and in `backlog_state.json`. Adapter failures do
+not change the goal outcome. The command prints a JSON result to stdout
 and exits 0 if all goals passed (including previously passed goals), 1
 otherwise, or 2 on validation error. The standalone module entry points
 `python3 -m agent_flow.batch` and `python3 -m agent_flow.backlog` remain
