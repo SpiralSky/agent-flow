@@ -81,6 +81,7 @@ def _child(command):
 
 def run_backlog(repo: Path, work_dir: Path, goals: tuple[BacklogGoal, ...], *,
                 auto_apply: bool = False, stop_on_failure: bool = True,
+                resume: bool = False,
                 records_db: Path | None = None, auth_source: Path | None = None,
                 codex_bin: Path | None = None, notify_queue: Path | None = None,
                 notify_cmd: str | None = None,
@@ -119,6 +120,15 @@ def run_backlog(repo: Path, work_dir: Path, goals: tuple[BacklogGoal, ...], *,
     apply_goal = apply_goal or apply
     results = [{'run_id': item.run_id, 'status': 'not_run', 'applied': False, 'error': None}
                for item in goals]
+    snapshot_path = work_dir / 'backlog_state.json'
+    prior = {}
+    if resume and snapshot_path.exists():
+        snapshot = json.loads(snapshot_path.read_text(encoding='utf-8'))
+        prior = {entry['run_id']: entry for entry in snapshot['results']}
+        for index, item in enumerate(goals):
+            entry = prior.get(item.run_id)
+            if entry and entry.get('status') == 'passed' and (not auto_apply or entry.get('applied') is True):
+                results[index] = dict(entry)
 
     def summary():
         failed = sum(r['status'] == 'failed' for r in results)
@@ -146,25 +156,36 @@ def run_backlog(repo: Path, work_dir: Path, goals: tuple[BacklogGoal, ...], *,
     for item, result in zip(goals, results):
         if stopped:
             break
+        if resume and result['status'] == 'passed':
+            continue
         publish('running', item.run_id)
         run_dir = work_dir / item.run_id
         try:
             state_path = run_dir / 'state.json'
-            if state_path.exists() and json.loads(state_path.read_text(encoding='utf-8')).get('status') == 'passed':
+            state_passed = (state_path.exists() and
+                            json.loads(state_path.read_text(encoding='utf-8')).get('status') == 'passed')
+            previous = prior.get(item.run_id, {})
+            apply_saved = (resume and auto_apply and state_passed and
+                           previous.get('status') in ('passed', 'failed'))
+            if not resume and state_passed:
                 result['status'] = 'skipped_passed'
             else:
-                try:
-                    outcome = execute_goal(item, repo, run_dir)
-                finally:
-                    if notify_queue is not None:
-                        if notify_cmd is None:
-                            export_pending_approvals(run_dir, notify_queue)
-                        else:
-                            exported = export_pending_approvals(run_dir, notify_queue, notify_cmd=notify_cmd)
-                            result['notification'] = exported['notification']
-                status = outcome.get('status') if isinstance(outcome, dict) else outcome
-                if status != 'passed':
-                    raise RuntimeError(f'goal did not pass: {status}')
+                if not apply_saved:
+                    if resume and run_dir.exists():
+                        archive = Path(tempfile.mkdtemp(dir=work_dir, prefix=f'.{item.run_id}-attempt-'))
+                        run_dir.rename(archive / item.run_id)
+                    try:
+                        outcome = execute_goal(item, repo, run_dir)
+                    finally:
+                        if notify_queue is not None:
+                            if notify_cmd is None:
+                                export_pending_approvals(run_dir, notify_queue)
+                            else:
+                                exported = export_pending_approvals(run_dir, notify_queue, notify_cmd=notify_cmd)
+                                result['notification'] = exported['notification']
+                    status = outcome.get('status') if isinstance(outcome, dict) else outcome
+                    if status != 'passed':
+                        raise RuntimeError(f'goal did not pass: {status}')
                 if auto_apply:
                     applied = apply_goal(run_dir, repo)
                     if applied is False or (isinstance(applied, dict) and applied.get('applied') is False):
@@ -187,6 +208,7 @@ def main(argv=None) -> int:
     parser.add_argument('--work-dir', required=True, type=Path)
     parser.add_argument('--backlog', required=True, type=Path)
     parser.add_argument('--auto-apply', action='store_true')
+    parser.add_argument('--resume', action='store_true')
     parser.add_argument('--continue-on-failure', action='store_true')
     parser.add_argument('--records-db', type=Path)
     parser.add_argument('--auth-source', type=Path)
@@ -199,7 +221,7 @@ def main(argv=None) -> int:
     except ValidationError as exc:
         print(f'agent-flow-backlog: {exc}', file=sys.stderr)
         return 2
-    result = run_backlog(args.repo, args.work_dir, goals, auto_apply=args.auto_apply,
+    result = run_backlog(args.repo, args.work_dir, goals, auto_apply=args.auto_apply, resume=args.resume,
                          stop_on_failure=not args.continue_on_failure, records_db=args.records_db,
                          auth_source=args.auth_source, codex_bin=args.codex_bin,
                          notify_queue=args.notify_queue, notify_cmd=args.notify_cmd)

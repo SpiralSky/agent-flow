@@ -86,9 +86,10 @@ class BacklogTests(unittest.TestCase):
                 redirect_stdout(io.StringIO()):
             self.assertEqual(main(['--repo', str(self.root), '--work-dir', str(self.root),
                                    '--backlog', str(self.path), '--notify-queue', str(queue),
-                                   '--notify-cmd', 'adapter --send']), 0)
+                                   '--notify-cmd', 'adapter --send', '--resume']), 0)
         self.assertEqual(run.call_args.kwargs['notify_queue'], queue)
         self.assertEqual(run.call_args.kwargs['notify_cmd'], 'adapter --send')
+        self.assertTrue(run.call_args.kwargs['resume'])
 
     def test_adapter_delivery_deduplication_and_failures(self):
         work = self.root / 'work'
@@ -138,6 +139,56 @@ class BacklogTests(unittest.TestCase):
         self.assertEqual(calls, [('execute', 'a'), ('apply', 'a'), ('execute', 'b'),
                                  ('execute', 'c'), ('apply', 'c')])
         self.assertEqual((result['status'], result['passed'], result['failed']), ('stopped', 2, 1))
+
+    def test_resume_retries_and_preserves_results_and_artifacts(self):
+        work = self.root / 'work'
+        calls = []
+        def first(item, repo, run):
+            calls.append(item.run_id)
+            run.mkdir(parents=True)
+            (run / 'state.json').write_text(json.dumps({'status': 'failed' if item.run_id == 'b' else 'passed'}))
+            (run / 'artifact').write_text('original')
+            return 'failed' if item.run_id == 'b' else 'passed'
+        initial = run_backlog(self.root, work, self.goals, auto_apply=True, execute_goal=first,
+                              apply_goal=lambda *args: True)
+        self.assertEqual(calls, ['a', 'b'])
+        self.assertEqual([r['status'] for r in initial['results']], ['passed', 'failed', 'not_run'])
+        # A stray passed state must not cause an unprocessed goal to be skipped.
+        (work / 'c').mkdir()
+        (work / 'c' / 'state.json').write_text('{"status":"passed"}')
+        calls.clear()
+        def retry(item, repo, run):
+            calls.append(('execute', item.run_id))
+            self.assertFalse(run.exists())
+            run.mkdir()
+            return 'passed'
+        def apply(run, repo):
+            calls.append(('apply', run.name))
+            return True
+        result = run_backlog(self.root, work, self.goals, resume=True, auto_apply=True,
+                             execute_goal=retry, apply_goal=apply)
+        self.assertEqual(calls, [('execute', 'b'), ('apply', 'b'), ('execute', 'c'), ('apply', 'c')])
+        self.assertEqual(result['results'][0], initial['results'][0])
+        self.assertTrue(all(r['applied'] for r in result['results']))
+        self.assertEqual(next(work.glob('.b-attempt-*/b/artifact')).read_text(), 'original')
+        self.assertTrue(list(work.glob('.c-attempt-*/c/state.json')))
+        self.assertEqual(json.loads((work / 'backlog_state.json').read_text())['results'], result['results'])
+
+    def test_resume_applies_saved_pass_and_matches_current_order(self):
+        work = self.root / 'work'
+        def execute(item, repo, run):
+            run.mkdir(parents=True)
+            (run / 'state.json').write_text('{"status":"passed"}')
+            return 'passed'
+        initial = run_backlog(self.root, work, self.goals[:2], execute_goal=execute)
+        calls = []
+        result = run_backlog(self.root, work, self.goals[1::-1], resume=True, auto_apply=True,
+                             execute_goal=lambda *args: self.fail('saved run executed'),
+                             apply_goal=lambda run, repo: calls.append(run.name))
+        self.assertEqual(calls, ['b', 'a'])
+        self.assertEqual([r['run_id'] for r in result['results']], ['b', 'a'])
+        self.assertTrue(all(r['applied'] for r in result['results']))
+        self.assertFalse(any(r['applied'] for r in initial['results']))
 
     def test_stop_resume_and_apply_failure(self):
         (self.root / 'a').mkdir()
