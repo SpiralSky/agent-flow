@@ -38,7 +38,10 @@ older runs without planner usage omit that field. By default, runs
 store records in `<run-dir>/records.sqlite`. Pass `--records-db PATH` to `run`
 to use a shared database, and pass the same option to `report` to count its
 records. Shared database counts include all runs in that database; report
-state and usage still come from the selected run directory.
+state and usage still come from the selected run directory. When timing is
+available, `timing.estimated_seconds` sums the initial launch estimate for
+each unit, while `timing.elapsed_seconds` sums the first recorded duration for
+each unit attempt, including retries. Both are rounded to two decimal places.
 
 `status` prints the current durable run status, counts of units by status, combined
 worker and planner token totals, and the number of pending approvals. A run
@@ -66,7 +69,28 @@ status, unit count, and count of distinct launched attempt IDs. The document als
 contains `total_runs`, `counts_by_status`, and `top_failure_reasons`, which counts
 worker failure events by nonempty reason, ordered by descending count and then
 reason alphabetically. A missing database is not created; operational errors go
-to stderr.
+to stderr. Each run also includes the same `timing` totals described above.
+
+Compare ETA estimates with observed attempt durations in a records database:
+
+```bash
+PYTHONPATH=src python3 -m agent_flow calibrate /path/to/records.sqlite
+```
+
+Calibration pairs a valid positive launch estimate with the first valid
+nonnegative elapsed duration for the same run, unit, and attempt. The launch
+must include a model and effort. The compact JSON reports four metrics:
+`sample_count` is the number of pairs; `mae_seconds` is the mean absolute
+error between estimates and durations; `median_ratio` is the median of
+elapsed divided by estimated seconds; and `scaled_mae_seconds` is the mean
+absolute error after multiplying estimates by that median ratio. With no
+samples, the count is zero and the other metrics are null.
+
+The top-level metrics pool all samples and calculate their own median ratio;
+`groups` contains the same metrics separately for each model and effort pair.
+This is a read-only shadow analysis: it opens the database read-only and does
+not change journal data, live seeds, policy, or scheduling. A missing database
+is not created.
 
 `approvals`
 prints the JSON list of requests persisted in `<run-dir>/approvals.sqlite`;
