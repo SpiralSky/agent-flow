@@ -345,6 +345,32 @@ class CLITests(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
                 self.assertIn("agent-flow:", result.stderr)
 
+    def test_notify_exports_pending_and_rejects_missing_run(self):
+        run = self.repo / "notify-run"
+        run.mkdir()
+        Approvals(run / "approvals.sqlite").request(
+            "request-1", scope="local", reason="needs consent", rule="R8", actor="worker")
+        queue = self.repo / "queue" / "pending.md"
+        result = self.cli("notify", run, "--queue-file", queue)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"pending_count": 1, "exported_count": 1,
+                         "skipped_count": 0, "queue_file": str(queue)})
+        content = queue.read_text(encoding="utf-8")
+        self.assertIn('approval_id: "request-1"', content)
+        repeated = self.cli("notify", run, "--queue-file", queue)
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        self.assertEqual(json.loads(repeated.stdout), {"pending_count": 1, "exported_count": 0,
+                         "skipped_count": 1, "queue_file": str(queue)})
+        self.assertEqual(queue.read_text(encoding="utf-8"), content)
+
+        missing_queue = self.repo / "missing-queue" / "pending.md"
+        missing = self.cli("notify", self.repo / "missing-run", "--queue-file", missing_queue)
+        self.assertEqual(missing.returncode, 2)
+        self.assertEqual(missing.stdout, "")
+        self.assertIn("agent-flow:", missing.stderr)
+        self.assertFalse(missing_queue.exists())
+        self.assertFalse(missing_queue.parent.exists())
+
     def test_validate_manifest(self):
         result = self.cli("validate-manifest", self.manifest)
         self.assertEqual(result.returncode, 0, result.stderr)

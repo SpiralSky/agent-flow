@@ -20,6 +20,7 @@ from .backlog import load_backlog, run_backlog
 from .codex import CodexConfig, CodexProcesses, codex_planner
 from .harness import MEMORY_KIB, check_contracts, detect_write_conflicts, mem_available_kib
 from .manager import run_goal
+from .notify import export_pending_approvals
 from .records import Records, stable_id
 from .report import calibrate_eta, run_status, summarize_history, summarize_records, summarize_run
 from .runner import Limits, Verification
@@ -278,6 +279,9 @@ def main(argv: list[str] | None = None) -> int:
     calibrate.add_argument("db_path", type=Path)
     approvals = commands.add_parser("approvals", help="list pending approval requests")
     approvals.add_argument("run_dir", type=Path)
+    notify = commands.add_parser("notify", help="export pending approvals to a queue")
+    notify.add_argument("run_dir", type=Path)
+    notify.add_argument("--queue-file", type=Path, required=True)
     approve = commands.add_parser("approve", help="respond to an approval request")
     approve.add_argument("run_dir", type=Path)
     approve.add_argument("request_id")
@@ -394,6 +398,10 @@ def main(argv: list[str] | None = None) -> int:
                 database = args.run_dir / "approvals.sqlite"
                 pending = Approvals(database).summarize_pending() if database.exists() else []
                 result = {"pending_count": len(pending), "pending": pending}
+            case "notify":
+                if not args.run_dir.is_dir():
+                    raise ValueError(f"run directory does not exist: {args.run_dir}")
+                result = export_pending_approvals(args.run_dir, args.queue_file)
             case "approve":
                 result = Approvals(args.run_dir / "approvals.sqlite").respond(
                     args.request_id, allow=args.allow, actor=args.actor)

@@ -19,6 +19,7 @@ python3 -m agent_flow inspect-state .agent-flow/run/state.json
 python3 -m agent_flow report .agent-flow/run
 python3 -m agent_flow status .agent-flow/run
 python3 -m agent_flow approvals .agent-flow/run
+python3 -m agent_flow notify .agent-flow/run --queue-file approvals.md
 # Use a request_id from the pending array in either response command:
 python3 -m agent_flow approve .agent-flow/run REQUEST_ID --allow --actor alice
 python3 -m agent_flow approve .agent-flow/run REQUEST_ID --deny --actor alice
@@ -122,6 +123,14 @@ as a JSON string.
 If the run directory exists but has no approvals database, `approvals` prints
 `{"pending_count": 0, "pending": []}` and exits 0 without creating a database.
 If `<run-dir>` does not exist, it exits 2.
+
+`agent-flow notify <run-dir> --queue-file <path>` exports pending approvals to
+a Markdown queue, preserving existing content. Its JSON reports `pending_count`
+for all pending requests, `exported_count` for newly added entries,
+`skipped_count` for requests already in the queue, and `queue_file` for the
+supplied queue path. Repeating the export skips complete approval IDs already
+present in the queue, so it does not add duplicate entries. A missing run
+directory exits 2 without creating the queue.
 
 ## Run with Codex
 
