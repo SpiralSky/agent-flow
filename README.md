@@ -17,6 +17,7 @@ python3 -m agent_flow validate-manifest plan.json
 python3 -m agent_flow check-contracts . plan.json
 python3 -m agent_flow inspect-state .agent-flow/run/state.json
 python3 -m agent_flow report .agent-flow/run
+python3 -m agent_flow status .agent-flow/run
 python3 -m agent_flow approvals .agent-flow/run
 python3 -m agent_flow approve .agent-flow/run REQUEST_ID --allow --actor alice
 python3 -m agent_flow approve .agent-flow/run REQUEST_ID --deny --actor alice
@@ -38,6 +39,11 @@ store records in `<run-dir>/records.sqlite`. Pass `--records-db PATH` to `run`
 to use a shared database, and pass the same option to `report` to count its
 records. Shared database counts include all runs in that database; report
 state and usage still come from the selected run directory.
+
+`status` prints the current durable run status, counts of units by status, combined
+worker and planner token totals, and the number of pending approvals. A run
+without durable state reports `planning`. Pass `--records-db PATH` when using
+a shared records database; status queries leave run artifacts and databases unchanged.
 
 Inspect a records database read-only with:
 

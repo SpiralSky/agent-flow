@@ -76,6 +76,36 @@ class CLITests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(json.loads(result.stdout)["valid"])
 
+    def test_status_module_entry_point_is_read_only(self):
+        def invoke(run, database):
+            result = subprocess.run(
+                [sys.executable, "-m", "agent_flow", "status", str(run), "--records-db", str(database)],
+                capture_output=True, text=True, cwd=self.repo, timeout=5,
+                env={**os.environ, "PYTHONPATH": str(Path.cwd() / "src")})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            data = json.loads(result.stdout)
+            self.assertEqual(result.stdout, json.dumps(data, sort_keys=True, separators=(",", ":")) + "\n")
+            return data
+
+        missing = self.repo / "missing" / "run"
+        database = self.repo / "missing-db" / "records.sqlite"
+        self.assertEqual(invoke(missing, database)["status"], "planning")
+        self.assertFalse(missing.parent.exists())
+        self.assertFalse(database.parent.exists())
+        run = self.repo / "status-run"
+        store = StateStore(run / "state.json")
+        store.initialize(RunState("run", "goal", {"one": "pending"}))
+        approvals = Approvals(run / "approvals.sqlite")
+        approvals.request("one", scope="local", reason="consent", rule="R8", actor="worker")
+        records = Records(self.repo / "records.sqlite")
+        records.add("observation", "one", {"value": 1})
+        before = {p.relative_to(self.repo): p.read_bytes() for p in self.repo.rglob("*") if p.is_file()}
+        data = invoke(run, self.repo / "records.sqlite")
+        self.assertEqual((data["status"], data["unit_counts"], data["pending_approvals"]),
+                         ("pending", {"pending": 1}, 1))
+        after = {p.relative_to(self.repo): p.read_bytes() for p in self.repo.rglob("*") if p.is_file()}
+        self.assertEqual(after, before)
+
     def test_approval_commands_persist_decisions_and_validate_arguments(self):
         approvals = Approvals(self.repo / "approvals.sqlite")
         details = dict(scope="local", reason="needs consent", rule="R8", actor="worker")

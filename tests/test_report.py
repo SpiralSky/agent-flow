@@ -8,6 +8,8 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+from agent_flow.approvals import Approvals
+from agent_flow.report import run_status
 from agent_flow.records import Records
 from agent_flow.schema import RunState
 from agent_flow.state import StateStore
@@ -34,6 +36,44 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         self.assertEqual(result.stdout, json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n")
+
+    def test_status_state_usage_and_approvals(self):
+        zero = {"input_tokens": 0, "cached_input_tokens": 0,
+                "output_tokens": 0, "reasoning_output_tokens": 0}
+        missing = self.root / "missing"
+        self.assertEqual(run_status(missing), {"status": "planning", "unit_counts": {},
+                         "token_totals": zero, "pending_approvals": 0})
+        self.assertFalse(missing.exists())
+        self.assertEqual(run_status(self.run_dir)["unit_counts"], {"pending": 2})
+
+        running = self.store.record(replace(self.initial, status="running",
+            unit_statuses={"first": "running", "second": "pending"}), "dispatch")
+        self.assertEqual(run_status(self.run_dir)["unit_counts"], {"running": 1, "pending": 1})
+        finished = replace(running, status="passed", unit_statuses={"first": "passed", "second": "passed"})
+        with patch.object(self.store, "_write_snapshot", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                self.store.record(finished, "finished")
+        attempt = self.run_dir / "attempt-first-1"
+        attempt.mkdir()
+        (attempt / "usage.json").write_text(json.dumps({"input_tokens": 10, "output_tokens": 2}))
+        self.assertEqual(run_status(self.run_dir)["token_totals"],
+                         {**zero, "input_tokens": 10, "output_tokens": 2})
+        (attempt / "usage.json").unlink()
+        planner = self.run_dir / "planner_usage.json"
+        planner.write_text(json.dumps({"input_tokens": 3, "reasoning_output_tokens": 4}))
+        self.assertEqual(run_status(self.run_dir)["token_totals"],
+                         {**zero, "input_tokens": 3, "reasoning_output_tokens": 4})
+        (attempt / "usage.json").write_text(json.dumps({"input_tokens": 10, "output_tokens": 2}))
+        approvals = Approvals(self.run_dir / "approvals.sqlite")
+        details = dict(scope="local", reason="consent", rule="R8", actor="worker")
+        approvals.request("pending", **details)
+        approvals.request("resolved", **details)
+        approvals.respond("resolved", allow=True, actor="user")
+        result = run_status(self.run_dir)
+        self.assertEqual(result, {"status": "passed", "unit_counts": {"passed": 2},
+            "token_totals": {"input_tokens": 13, "cached_input_tokens": 0,
+                             "output_tokens": 2, "reasoning_output_tokens": 4},
+            "pending_approvals": 1})
 
     def test_latest_durable_state_usage_and_record_counts(self):
         running = self.store.record(replace(self.initial, status="running"), "dispatch")
