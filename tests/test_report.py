@@ -60,6 +60,10 @@ class ReportTests(unittest.TestCase):
         (nested / "usage.json").write_text('{"input_tokens":999}', encoding="utf-8")
         (self.run_dir / "attempt-file").write_text("not a directory", encoding="utf-8")
 
+        (self.run_dir / "planner_usage.json").write_text(json.dumps({
+            "input_tokens": 100, "cached_input_tokens": 20,
+            "output_tokens": 30, "reasoning_output_tokens": 4,
+        }), encoding="utf-8")
         records = Records(self.run_dir / "records.sqlite")
         records.add("observation", "one", {"value": 1})
         records.add("observation", "two", {"value": 2})
@@ -68,6 +72,8 @@ class ReportTests(unittest.TestCase):
             "status": "failed", "unit_statuses": {"first": "failed", "second": "passed"},
             "token_totals": {"input_tokens": 17, "cached_input_tokens": 3,
                              "output_tokens": 6, "reasoning_output_tokens": 1},
+            "planner_token_totals": {"input_tokens": 100, "cached_input_tokens": 20,
+                                     "output_tokens": 30, "reasoning_output_tokens": 4},
             "record_counts": {"observation": 2, "decision": 1},
         })
         self.assertEqual(self.store.state_path.read_bytes(), snapshot)

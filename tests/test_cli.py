@@ -36,6 +36,8 @@ if args[args.index("--sandbox") + 1] == "read-only":
         "unit_id": "update", "objective": "Update the file", "write_files": [filename],
         "eta_seconds": 5, "contracts": [{"path": filename, "provides": ["value"]}],
     }]}
+    print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 11,
+        "cached_input_tokens": 4, "output_tokens": 5, "reasoning_output_tokens": 2}}))
     print(json.dumps({"type": "item.completed", "item": {
         "type": "agent_message", "text": json.dumps(plan)}}))
 else:
@@ -207,6 +209,10 @@ class CLITests(unittest.TestCase):
         self.assertTrue(any(entry["data"].get("evidence") == "verifier-ok\n"
                             for _, entry in journal))
         self.assertEqual((repo / "value.py").read_text(), original)
+        self.assertEqual(json.loads((run_dir / "planner_usage.json").read_text()), {
+            "input_tokens": 11, "cached_input_tokens": 4,
+            "output_tokens": 5, "reasoning_output_tokens": 2,
+        })
 
     def test_run_exits_one_when_shell_verification_fails(self):
         original, updated = "def value(): return 0\n", "def value(): return 42\n"
@@ -221,6 +227,7 @@ class CLITests(unittest.TestCase):
         repo, run_dir, args = self.run_command("Main.java", original, updated, frozen=True)
         result = self.invoke_run(args, "grep -qx 'class Main { int value = 42; }' Main.java")
         self.check_run(result, repo, run_dir, "Main.java", updated, passed=True)
+        self.assertFalse((run_dir / "planner_usage.json").exists())
 
     def test_shared_records_across_runs_and_reports(self):
         original, updated = "def value(): return 0\n", "def value(): return 42\n"

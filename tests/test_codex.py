@@ -66,6 +66,7 @@ if args[args.index("--sandbox") + 1] == "read-only":
     elif goal["objective"] == "invalid schema":
         message(json.dumps({"goal": goal, "units": [], "active_rules": ["one", "two", "three"]}))
     else:
+        emit({"type": "turn.completed", "usage": {"input_tokens": 5, "cached_input_tokens": 2, "output_tokens": 3, "reasoning_output_tokens": 1}})
         message("Preparing the plan.")
         message(json.dumps({
             "goal": goal, "units": [{"unit_id": "planned", "objective": "Set value",
@@ -238,6 +239,16 @@ class CodexTests(unittest.TestCase):
         plan = codex_planner(config)(goal, Decision(DecisionPolicy("balanced"), (), ()))
         self.assertEqual(plan, PlanManifest(
             goal, (TaskUnit("planned", "Set value", ("file.py",), eta_seconds=5),), RULES))
+
+    def test_planner_writes_totals_for_completed_turns(self):
+        usage_path = self.root / "planner_usage.json"
+        plan = codex_planner(self.config, usage_path=usage_path)(
+            self.goal, Decision(DecisionPolicy("balanced"), (), ()))
+        self.assertEqual(plan.goal, self.goal)
+        self.assertEqual(json.loads(usage_path.read_text()), {
+            "input_tokens": 113, "cached_input_tokens": 32,
+            "output_tokens": 35, "reasoning_output_tokens": 10,
+        })
 
     def test_planner_sees_only_committed_head_of_dirty_repo(self):
         repo = create_repo(self.root, "repo", {

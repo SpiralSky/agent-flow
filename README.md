@@ -31,7 +31,9 @@ input or an operational error. Write overlaps are reported by
 `check-host` reports the live 0.5 and 4 GiB default thresholds per worker.
 
 `report` prints a JSON run summary with `status`, `unit_statuses`,
-`token_totals` across attempts, and `record_counts` by kind. By default, runs
+`token_totals` across worker attempts, and `record_counts` by kind. When planner
+usage is available, `planner_token_totals` reports its four token counts separately;
+older runs without planner usage omit that field. By default, runs
 store records in `<run-dir>/records.sqlite`. Pass `--records-db PATH` to `run`
 to use a shared database, and pass the same option to `report` to count its
 records. Shared database counts include all runs in that database; report
