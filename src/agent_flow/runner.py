@@ -895,7 +895,7 @@ class Runner:
             if self.state.unit_statuses[unit.unit_id] == "passed" or (
                 self.events[unit.unit_id] and self.events[unit.unit_id][-1].event == "partial_integrated")
         )
-        for unit in self.order:
+        for unit in self._integration_order:
             status = self.state.unit_statuses[unit.unit_id]
             if status in _TERMINAL or status == "escalated":
                 continue
@@ -933,6 +933,29 @@ class Runner:
             for conflict in detect_write_conflicts(tuple(valid), repo=self.integration):
                 result[conflict.second_unit].add(conflict.first_unit)
         self._conflicts = result
+        self._integration_order = self.order
+        if self.manifest.mode == "merge_all" and (self.policy.integration_wave or
+                any(unit.integration_wave is not None for unit in self.order)):
+            depths = {}
+            for unit in self.order:
+                depths[unit.unit_id] = max((depths[key] + 1 for key in unit.depends_on), default=0)
+            positions = {unit.unit_id: index for index, unit in enumerate(self.order)}
+            remaining = {unit.unit_id: unit for unit in self.order}
+            ordered = []
+            while remaining:
+                eligible = [unit for unit in remaining.values()
+                            if not ((set(unit.depends_on) | result.get(unit.unit_id, set()))
+                                    & remaining.keys())]
+                def priority(unit):
+                    wave = unit.integration_wave
+                    if wave is None and self.policy.integration_wave:
+                        wave = depths[unit.unit_id]
+                    return (wave is None, wave if wave is not None else 0,
+                            positions[unit.unit_id])
+                unit = min(eligible, key=priority)
+                ordered.append(unit)
+                del remaining[unit.unit_id]
+            self._integration_order = tuple(ordered)
         return result
 
     def _step(self, lock_fd, all_events):

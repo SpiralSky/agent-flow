@@ -10,7 +10,7 @@ from io import StringIO
 
 from agent_flow.cli import main
 from agent_flow.runner import GitError, Limits, LocalGit, LocalProcesses, Observation, Runner, Verification
-from agent_flow.schema import ContractSpec, Goal, PlanManifest, RunState, TaskUnit, ValidationError
+from agent_flow.schema import ContractSpec, DecisionPolicy, Goal, PlanManifest, RunState, TaskUnit, ValidationError
 from agent_flow.state import StateStore
 from test_smoke_cross_repo import RULES, SimulatedCrash, create_repo, git, worker
 
@@ -183,6 +183,44 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue((processes.attempts[2].checkout / "a.txt").is_file())
         events = tuple(runner.store.events())
         self.assertEqual([e.unit_id for e in events if e.event == "integrated"], ["a", "b", "c"])
+
+    def test_integration_wave_ordering(self):
+        cases = (
+            ("explicit", (TaskUnit("a", "work", (), integration_wave=2),
+                          TaskUnit("b", "work", (), integration_wave=0),
+                          TaskUnit("c", "work", ())), False, ["b", "a", "c"]),
+            ("ties", (TaskUnit("a", "work", (), integration_wave=1),
+                      TaskUnit("b", "work", (), integration_wave=1),
+                      TaskUnit("c", "work", (), integration_wave=0)), False, ["c", "a", "b"]),
+            ("precedence", (TaskUnit("a", "work", ("file.py",), integration_wave=9),
+                            TaskUnit("b", "work", ("file.py",), integration_wave=0),
+                            TaskUnit("c", "work", (), depends_on=("a",), integration_wave=0),
+                            TaskUnit("d", "work", (), integration_wave=1)), False,
+             ["d", "a", "b", "c"]),
+            ("policy", (TaskUnit("a", "work", ()),
+                        TaskUnit("b", "work", (), depends_on=("a",)),
+                        TaskUnit("c", "work", ())), True, ["a", "c", "b"]),
+            ("legacy", (TaskUnit("a", "work", ()),
+                        TaskUnit("b", "work", (), depends_on=("a",)),
+                        TaskUnit("c", "work", ())), False, ["a", "b", "c"]),
+        )
+        for name, units, enabled, expected in cases:
+            with self.subTest(name=name):
+                def script(attempt, now):
+                    if attempt.unit.unit_id == "a":
+                        return Observation(started=now, alive=True)
+                    return Observation(started=now, finished=now, exit_code=0)
+                processes = FakeProcesses(script)
+                runner = self.runner(units, processes, path=name)
+                runner.policy = DecisionPolicy(self.goal.tradeoff, integration_wave=enabled)
+                def release(seconds):
+                    first = processes.attempts[0]
+                    processes.observations[first.directory] = Observation(0, 0, 0)
+                    processes.advance(seconds)
+                runner.sleep = release
+                self.assertEqual(runner.run().state.status, "passed")
+                events = tuple(runner.store.events())
+                self.assertEqual([e.unit_id for e in events if e.event == "integrated"], expected)
 
     def test_launch_recovery_does_not_launch_twice(self):
         class CrashAfterLaunch(FakeProcesses):
