@@ -16,7 +16,7 @@ from ._worker import atomic_json
 from .harness import build_codex_home, worker_environment
 from .records import Decision
 from .runner import Attempt, LocalGit, LocalProcesses
-from .schema import Goal, PlanManifest, ValidationError
+from .schema import Goal, PlanManifest, ValidationError, load_json
 
 
 @dataclass(frozen=True)
@@ -94,8 +94,11 @@ def _planner_prompt(goal: Goal, decision: Decision) -> str:
         "unit fields are depends_on (unit IDs), read_files (objects with path and optional "
         "inclusive start_line and end_line), contracts (objects with Python path and "
         "optional provides list of symbols), model, effort (low, medium, high, xhigh), "
-        "resource_class (light or heavy), and tags (3 to 4 compact string values keyed by "
-        "complexity, coupling, test_weight, or domain). Use the supplied policy to choose "
+        "resource_class (light or heavy), and tags as a JSON object mapping 3–5 string keys "
+        "to string values, never a list. The current schema permits only 3–4 keys from "
+        "complexity, coupling, test_weight, and domain, with compact string values. "
+        "Run targeted tests for edited modules. Put an edited source file and its existing "
+        "paired test in the same unit's write_files. Use the supplied policy to choose "
         "unit profiles and align the work with the acceptance criteria. "
         "Any documentation or test unit that verifies a newly added CLI command or "
         "symbol must list the implementing unit's ID in depends_on.\n\n"
@@ -145,37 +148,45 @@ def codex_planner(config: CodexConfig, *, repo: str | Path | None = None,
                 home, launcher_path=os.defpath if config.launcher_path is None else config.launcher_path)
             argv = _argv(config, checkout, sandbox="read-only", model=model, effort=effort,
                          extra_args=("--skip-git-repo-check",))
-            output = _planner_output(argv, checkout, environment, _planner_prompt(goal, decision))
-
-        final = None
-        totals = dict.fromkeys(("input_tokens", "cached_input_tokens", "output_tokens",
-                                "reasoning_output_tokens"), 0)
-        try:
-            for line in output.splitlines():
-                event = json.loads(line)
-                if not isinstance(event, dict):
-                    raise ValidationError("Codex planner event must be an object")
-                if event.get("type") == "turn.failed":
-                    raise ValidationError("Codex planner turn failed")
-                if event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
-                    usage = event["usage"]
-                    for field in totals:
-                        value = usage.get(field, 0)
-                        if type(value) is int and value >= 0:
-                            totals[field] += value
-                item = event.get("item")
-                if (event.get("type") == "item.completed" and isinstance(item, dict)
-                        and item.get("type") == "agent_message"):
-                    final = item.get("text")
-            if not isinstance(final, str):
-                raise ValidationError("Codex planner produced no final message")
-            manifest = PlanManifest.from_json(final)
-        except (ValueError, RecursionError) as exc:
-            raise ValidationError(f"invalid Codex planner output: {exc}") from exc
-        if manifest.goal != goal:
-            raise ValidationError("Codex planner changed the intake goal")
-        if usage_path is not None:
-            atomic_json(Path(usage_path), totals)
-        return manifest
+            prompt = _planner_prompt(goal, decision)
+            totals = dict.fromkeys(("input_tokens", "cached_input_tokens", "output_tokens",
+                                    "reasoning_output_tokens"), 0)
+            for attempt in range(2):
+                output = _planner_output(argv, checkout, environment, prompt)
+                final = None
+                try:
+                    for line in output.splitlines():
+                        event = json.loads(line)
+                        if not isinstance(event, dict):
+                            raise ValidationError("Codex planner event must be an object")
+                        if event.get("type") == "turn.failed":
+                            raise ValidationError("Codex planner turn failed")
+                        if event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
+                            usage = event["usage"]
+                            for field in totals:
+                                value = usage.get(field, 0)
+                                if type(value) is int and value >= 0:
+                                    totals[field] += value
+                        item = event.get("item")
+                        if (event.get("type") == "item.completed" and isinstance(item, dict)
+                                and item.get("type") == "agent_message"):
+                            final = item.get("text")
+                    if not isinstance(final, str):
+                        raise ValidationError("Codex planner produced no final message")
+                    data = load_json(final)
+                except (ValueError, RecursionError) as exc:
+                    raise ValidationError(f"invalid Codex planner output: {exc}") from exc
+                try:
+                    manifest = PlanManifest.from_dict(data)
+                except ValidationError as exc:
+                    if attempt:
+                        raise ValidationError(f"invalid Codex planner output: {exc}") from exc
+                    prompt += f"\n\nThe previous manifest failed validation: {exc}\nReturn a corrected manifest."
+                    continue
+                if manifest.goal != goal:
+                    raise ValidationError("Codex planner changed the intake goal")
+                if usage_path is not None:
+                    atomic_json(Path(usage_path), totals)
+                return manifest
 
     return plan

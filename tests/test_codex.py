@@ -49,7 +49,7 @@ if args[args.index("--sandbox") + 1] == "read-only":
     assert args[args.index("-c") + 1] == 'model_reasoning_effort="low"'
     assert "--skip-git-repo-check" in args and "--worker-test" not in args
     assert found == {"auth.json", "config.toml"}
-    inputs = json.loads(prompt.split("\\n\\n", 1)[1])
+    inputs, _ = json.JSONDecoder().raw_decode(prompt.split("\\n\\n", 1)[1])
     assert inputs["policy"]["worker_count"] == 4
     goal = inputs["goal"]
     if goal["objective"] == "Inspect committed tree":
@@ -130,6 +130,46 @@ class CodexTests(unittest.TestCase):
         self.assertIn(
             "Any documentation or test unit that verifies a newly added CLI command or "
             "symbol must list the implementing unit's ID in depends_on.", prompt)
+
+    def test_planner_prompt_describes_test_and_tag_ownership_rules(self):
+        prompt = _planner_prompt(self.goal, Decision(DecisionPolicy("balanced"), (), ()))
+        self.assertIn("Run targeted tests for edited modules", prompt)
+        self.assertIn("edited source file and its existing paired test in the same unit's write_files", prompt)
+        self.assertIn("JSON object mapping 3–5 string keys to string values, never a list", prompt)
+        self.assertIn("only 3–4 keys from complexity, coupling, test_weight, and domain", prompt)
+
+    def test_planner_retries_schema_error_with_feedback_and_combines_usage(self):
+        usage_path = self.root / "usage.json"
+        invalid = {"goal": self.goal.to_dict(), "units": [], "active_rules": list(RULES)}
+        valid = PlanManifest(self.goal, (TaskUnit("edit", "Edit", ("file.py",)),), RULES).to_dict()
+        def output(data):
+            return (json.dumps({"type": "turn.completed", "usage": USAGE}) + "\n" +
+                    json.dumps({"type": "item.completed", "item": {
+                        "type": "agent_message", "text": json.dumps(data)}})).encode()
+        with patch("agent_flow.codex._planner_output", side_effect=[output(invalid), output(valid)]) as call:
+            result = codex_planner(self.config, usage_path=usage_path)(
+                self.goal, Decision(DecisionPolicy("balanced"), (), ()))
+        self.assertEqual(result.to_dict(), valid)
+        self.assertEqual(call.call_count, 2)
+        self.assertIn("manifest requires at least one unit", call.call_args_list[1].args[3])
+        self.assertEqual(json.loads(usage_path.read_text()), {k: 2 * v for k, v in USAGE.items()})
+
+    def test_planner_retries_only_schema_validation(self):
+        decision = Decision(DecisionPolicy("balanced"), (), ())
+        invalid = json.dumps({"goal": self.goal.to_dict(), "units": [], "active_rules": list(RULES)})
+        def output(message):
+            return json.dumps({"type": "item.completed", "item": {
+                "type": "agent_message", "text": message}}).encode()
+        with patch("agent_flow.codex._planner_output", return_value=output(invalid)) as call:
+            with self.assertRaisesRegex(ValidationError, "manifest requires at least one unit"):
+                codex_planner(self.config)(self.goal, decision)
+            self.assertEqual(call.call_count, 2)
+        for malformed in ("{", '{"x": 1, "x": 2}', '{"x": NaN}'):
+            with self.subTest(malformed=malformed), patch(
+                    "agent_flow.codex._planner_output", return_value=output(malformed)) as call:
+                with self.assertRaises(ValidationError):
+                    codex_planner(self.config)(self.goal, decision)
+                self.assertEqual(call.call_count, 1)
 
     def run_worker(self, objective, *, config=None, tool_seconds=2,
                    model="worker-model", effort="medium"):
