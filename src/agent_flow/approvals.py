@@ -67,6 +67,14 @@ class Approvals:
         """Expose the persisted local notification inbox."""
         return tuple(value for _, value in self.store.items("request"))
 
+    def summarize_pending(self) -> list[dict[str, object]]:
+        """Return unanswered, unexpired requests in creation order."""
+        now = self.now()
+        pending = [request for request in self.requests()
+                   if self.store.get(stable_id("response", request["request_id"])) is None
+                   and not self._expired(request, now)]
+        return sorted(pending, key=lambda request: datetime.fromisoformat(request["created"]))
+
     def preference(self, *, scope, action: Action, rule, actor):
         if action not in {"allow", "hold", "escalate"} or not all((scope, rule, actor)):
             raise ValidationError("invalid approval preference")

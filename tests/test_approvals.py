@@ -50,3 +50,27 @@ class ApprovalsTests(unittest.TestCase):
         approvals.preference(scope="separate", action="escalate", rule="route", actor="owner")
         approvals.request("escalate", **{**self.request, "scope": "separate"})
         self.assertEqual(approvals.decide("escalate").action, "escalate")
+
+    def test_summarize_pending(self):
+        approvals = self.approvals
+        self.assertEqual(approvals.summarize_pending(), [])
+        approvals.preference(scope="local", action="allow", rule="auto", actor="owner")
+        approvals.request("earlier", **self.request, explicit=False)
+        earlier = {**self.request, "request_id": "earlier", "ttl_seconds": None,
+                   "explicit": False, "created": self.now.isoformat()}
+        approvals.request("expired", **self.request, ttl_seconds=1)
+        approvals.request("allowed", **self.request)
+        approvals.request("denied", **self.request)
+        approvals.respond("allowed", allow=True, actor="user")
+        approvals.respond("denied", allow=False, actor="user")
+        self.now += timedelta(seconds=2)
+        approvals.request("later", **self.request, ttl_seconds=10)
+        later = {**self.request, "request_id": "later", "ttl_seconds": 10,
+                 "explicit": True, "created": self.now.isoformat()}
+        responses = approvals.store.items("response")
+        self.assertEqual(approvals.summarize_pending(), [earlier, later])
+        self.assertEqual(approvals.store.items("response"), responses)
+        self.assertEqual(approvals.store.items("audit"), ())
+        self.now += timedelta(seconds=10)
+        approvals.respond("earlier", allow=False, actor="user")
+        self.assertEqual(approvals.summarize_pending(), [])
