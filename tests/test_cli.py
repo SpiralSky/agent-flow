@@ -102,7 +102,7 @@ class CLITests(unittest.TestCase):
                     else:
                         run.assert_called_once_with(Path.cwd(), spec.with_name("spec.json.runs"),
                             ("item",), auto_apply=False, stop_on_failure=True, records_db=None,
-                            auth_source=None, codex_bin=None)
+                            auth_source=None, codex_bin=None, notify_queue=None)
             with patch(f"agent_flow.cli.load_{command}", side_effect=ValueError("bad spec")):
                 self.assertEqual(self.cli(command, spec).returncode, 2)
         common = ["--records-db", "db", "--auth-source", "auth", "--codex-bin", "binary"]
@@ -113,9 +113,11 @@ class CLITests(unittest.TestCase):
                 "auth_source": Path("auth"), "codex_bin": "binary"})
         with patch("agent_flow.cli.load_backlog", return_value=()), \
                 patch("agent_flow.cli.run_backlog", return_value={"status": "passed"}) as run:
-            self.assertEqual(self.cli("backlog", spec, "--auto-apply", "--continue-on-failure", *common).returncode, 0)
+            self.assertEqual(self.cli("backlog", spec, "--auto-apply", "--continue-on-failure",
+                                      "--notify-queue", "queue.json", *common).returncode, 0)
             self.assertEqual(run.call_args.kwargs, {"auto_apply": True, "stop_on_failure": False,
-                "records_db": Path("db"), "auth_source": Path("auth"), "codex_bin": "binary"})
+                "records_db": Path("db"), "auth_source": Path("auth"), "codex_bin": "binary",
+                "notify_queue": Path("queue.json")})
 
     def test_environment_delivery_and_resume(self):
         repo, run_dir, args = self.run_command("value.py", "def value(): return 0\n", "def value(): return 42\n")

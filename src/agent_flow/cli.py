@@ -303,6 +303,7 @@ def main(argv: list[str] | None = None) -> int:
     backlog.add_argument("--records-db", type=Path)
     backlog.add_argument("--auth-source", type=Path)
     backlog.add_argument("--codex-bin")
+    backlog.add_argument("--notify-queue", type=Path)
     run = commands.add_parser("run", help="plan, execute, and verify a goal with Codex")
     run.add_argument("--env", action="append", default=[], metavar="KEY=VAL")
     run.add_argument("--repo", required=True, type=Path)
@@ -350,7 +351,7 @@ def main(argv: list[str] | None = None) -> int:
                                      load_backlog(args.spec), auto_apply=args.auto_apply,
                                      stop_on_failure=not args.continue_on_failure,
                                      records_db=args.records_db, auth_source=args.auth_source,
-                                     codex_bin=args.codex_bin)
+                                     codex_bin=args.codex_bin, notify_queue=args.notify_queue)
                 print(json.dumps(result, sort_keys=True, separators=(",", ":")))
                 return int(result["status"] != "passed")
             case "run":
