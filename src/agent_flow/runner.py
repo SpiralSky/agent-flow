@@ -623,6 +623,12 @@ class Runner:
         if type(multiplier) not in (int, float) or not math.isfinite(multiplier) or multiplier <= 0:
             raise ValidationError("ETA calibration multiplier must be positive and finite")
         eta = raw_eta if multiplier == 1.0 else max(30.0, raw_eta * multiplier)
+        eta_failures = sum(event.event == "worker_failure" and
+                           event.data.get("reason") == "ETA deadline exceeded"
+                           for event in history)
+        growth = min(1.5, 1.0 + 0.25 * eta_failures)
+        multiplier *= growth
+        eta *= growth
         self._record(
             "launch_intent", unit, "running", attempt_id=attempt_id,
             base=self.base if self.manifest.mode == "pick_best" else self._current(),
@@ -662,9 +668,9 @@ class Runner:
             attempt_id=attempt, failure_key=key, consecutive=repeated, reason=reason,
             retry=retry, elapsed_seconds=elapsed)
 
-    def _request(self, data):
+    def _request(self, data, explicit=True):
         return self.approvals.request(data["request_id"], scope=data["scope"], reason=data["reason"],
-                                      rule="R8", actor=data["attempt_id"])
+                                      rule="R8", actor=data["attempt_id"], explicit=explicit)
 
     def _worker_limits(self, observed, deadline):
         """Evaluate timeouts against event times, including a completed attempt."""
@@ -824,6 +830,14 @@ class Runner:
             else:
                 self._record("integrated", unit, "passed", commit=data["after"], evidence=data["evidence"])
 
+    def _admission(self, unit, reserved):
+        for retry in range(self.limits.retries + 1):
+            admission = check_admission(unit.resource_class, meminfo=self.meminfo,
+                                        heavy_kib=self.limits.heavy_kib, reserved_kib=reserved)
+            if admission.admitted or reserved or retry == self.limits.retries:
+                return admission
+            self.sleep(min(self.limits.poll_seconds * (2 ** retry), 1.0))
+
     def _advance_attempt(self, unit, history, lock_fd):
         last = history[-1]
         data = last.data
@@ -848,8 +862,12 @@ class Runner:
                 try:
                     attempt = self._attempt(unit, data)
                     reserved = self._reserved(unit.unit_id)
-                    admission = check_admission(unit.resource_class, meminfo=self.meminfo,
-                                                heavy_kib=self.limits.heavy_kib, reserved_kib=reserved)
+                    try:
+                        admission = self._admission(unit, reserved)
+                    except (OSError, ValidationError) as exc:
+                        self._record("admission_blocked", unit, "failed",
+                                     attempt_id=data["attempt_id"], reason=str(exc))
+                        return True
                     if not admission.admitted:
                         self._record("admission_blocked", unit, "pending" if reserved else "failed",
                                      attempt_id=data["attempt_id"], available_kib=admission.available_kib,
@@ -1135,9 +1153,7 @@ class Runner:
                     self._record("missing_eta", unit, "failed", reason="bounded planner ETA required")
                     return "progress"
                 try:
-                    admission = check_admission(unit.resource_class, meminfo=self.meminfo,
-                                                heavy_kib=self.limits.heavy_kib,
-                                                reserved_kib=self._reserved())
+                    admission = self._admission(unit, self._reserved())
                 except (OSError, ValidationError) as exc:
                     self._record("admission_blocked", unit, "failed", reason=str(exc))
                     return "progress"
