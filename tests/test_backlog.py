@@ -153,7 +153,7 @@ class BacklogTests(unittest.TestCase):
                               apply_goal=lambda *args: True)
         self.assertEqual(calls, ['a', 'b'])
         self.assertEqual([r['status'] for r in initial['results']], ['passed', 'failed', 'not_run'])
-        # A stray passed state must not cause an unprocessed goal to be skipped.
+        # A completed run can be applied even if the backlog snapshot is stale.
         (work / 'c').mkdir()
         (work / 'c' / 'state.json').write_text('{"status":"passed"}')
         calls.clear()
@@ -167,11 +167,33 @@ class BacklogTests(unittest.TestCase):
             return True
         result = run_backlog(self.root, work, self.goals, resume=True, auto_apply=True,
                              execute_goal=retry, apply_goal=apply)
-        self.assertEqual(calls, [('execute', 'b'), ('apply', 'b'), ('execute', 'c'), ('apply', 'c')])
+        self.assertEqual(calls, [('execute', 'b'), ('apply', 'b'), ('apply', 'c')])
         self.assertEqual(result['results'][0], initial['results'][0])
         self.assertTrue(all(r['applied'] for r in result['results']))
         self.assertEqual(next(work.glob('.b-attempt-*/b/artifact')).read_text(), 'original')
-        self.assertTrue(list(work.glob('.c-attempt-*/c/state.json')))
+        self.assertFalse(list(work.glob('.c-attempt-*')))
+        self.assertEqual(json.loads((work / 'c' / 'state.json').read_text())['status'], 'passed')
+        self.assertEqual(json.loads((work / 'backlog_state.json').read_text())['results'], result['results'])
+
+    def test_resume_applies_passed_run_with_running_snapshot(self):
+        work = self.root / 'work'
+        run = work / 'a'
+        run.mkdir(parents=True)
+        (run / 'state.json').write_text('{"status":"passed"}')
+        (run / 'artifact').write_text('original')
+        (work / 'backlog_state.json').write_text(json.dumps({
+            'status': 'running', 'current_run_id': 'a',
+            'results': [{'run_id': 'a', 'status': 'running', 'applied': False, 'error': None}],
+        }))
+        calls = []
+        result = run_backlog(self.root, work, self.goals[:1], resume=True, auto_apply=True,
+                             execute_goal=lambda *args: self.fail('saved run executed'),
+                             apply_goal=lambda run_dir, repo: calls.append(run_dir))
+        self.assertEqual(calls, [run])
+        self.assertEqual((run / 'artifact').read_text(), 'original')
+        self.assertFalse(list(work.glob('.a-attempt-*')))
+        self.assertEqual(result['results'][0]['status'], 'passed')
+        self.assertTrue(result['results'][0]['applied'])
         self.assertEqual(json.loads((work / 'backlog_state.json').read_text())['results'], result['results'])
 
     def test_resume_applies_saved_pass_and_matches_current_order(self):

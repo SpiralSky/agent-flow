@@ -164,9 +164,7 @@ def run_backlog(repo: Path, work_dir: Path, goals: tuple[BacklogGoal, ...], *,
             state_path = run_dir / 'state.json'
             state_passed = (state_path.exists() and
                             json.loads(state_path.read_text(encoding='utf-8')).get('status') == 'passed')
-            previous = prior.get(item.run_id, {})
-            apply_saved = (resume and auto_apply and state_passed and
-                           previous.get('status') in ('passed', 'failed'))
+            apply_saved = resume and auto_apply and state_passed
             if not resume and state_passed:
                 result['status'] = 'skipped_passed'
             else:
