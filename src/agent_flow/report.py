@@ -164,6 +164,59 @@ def _pending_approvals(database):
 
 
 
+def summarize_portfolio(experiments_dir, *, records_db=None):
+    """Summarize immediate run and backlog directories without modifying them."""
+    root = Path(experiments_dir)
+    counts = {"total": 0, "passed": 0, "running": 0, "failed": 0}
+    recent = []
+    databases = set()
+    for directory in root.iterdir():
+        if not directory.is_dir():
+            continue
+        run_snapshot = directory / "state.json"
+        backlog_snapshot = directory / "backlog_state.json"
+        backlog = None
+        if run_snapshot.exists():
+            snapshot = run_snapshot
+            kind = "run"
+            status = StateStore(snapshot).inspect().status
+        elif backlog_snapshot.exists():
+            snapshot = backlog_snapshot
+            kind = "backlog"
+            backlog = load_json(snapshot.read_text(encoding="utf-8"))
+            status = backlog["status"]
+        else:
+            continue
+        category = ("running" if status in {"pending", "running"} else
+                    "passed" if status == "passed" else
+                    "failed" if status in {"stopped", "failed", "blocked", "escalated"} else None)
+        if category is None:
+            raise ValidationError(f"{snapshot}: unknown status {status!r}")
+        counts["total"] += 1
+        counts[category] += 1
+        if category != "passed":
+            recent.append((snapshot.stat().st_mtime_ns, directory.name,
+                           {"directory": directory.name, "kind": kind, "status": status}))
+        if records_db is None:
+            databases.add((directory / "approvals.sqlite").resolve())
+            if backlog is not None:
+                ids = [entry.get("run_id") for entry in backlog.get("results", [])
+                       if isinstance(entry, dict)]
+                ids.append(backlog.get("current_run_id"))
+                base = directory.resolve()
+                for run_id in ids:
+                    if (isinstance(run_id, str) and run_id not in {"", ".", ".."}
+                            and Path(run_id).name == run_id):
+                        child = (directory / run_id).resolve()
+                        if child.parent == base:
+                            databases.add((child / "approvals.sqlite").resolve())
+    if records_db is not None:
+        databases = {Path(records_db).expanduser().resolve()}
+    recent.sort(key=lambda item: (-item[0], item[1]))
+    return {**counts, "pending_approvals": sum(_pending_approvals(db) for db in databases),
+            "recent_items": [item[2] for item in recent[:5]]}
+
+
 def format_digest(run_dir, *, records_db=None):
     """Format a compact, read-only digest of a run or backlog snapshot."""
     directory = Path(run_dir)

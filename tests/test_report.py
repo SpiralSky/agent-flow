@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_flow.approvals import Approvals
-from agent_flow.report import format_digest, eta_multiplier, calibrate_eta, run_status, summarize_history, summarize_run, summarize_shadow
+from agent_flow.report import format_digest, eta_multiplier, calibrate_eta, run_status, summarize_history, summarize_run, summarize_shadow, summarize_portfolio
 from agent_flow.records import Records
 from agent_flow.schema import RunState, ValidationError
 from agent_flow.state import StateStore
@@ -38,6 +38,54 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         self.assertEqual(result.stdout, json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n")
+
+    def test_portfolio_discovery_counts_and_order(self):
+        root = self.root / "portfolio"
+        root.mkdir()
+        for name, status in (("a", "pending"), ("b", "running"), ("c", "failed"),
+                             ("d", "blocked"), ("e", "escalated"), ("f", "passed")):
+            store = StateStore(root / name / "state.json")
+            state = store.initialize(RunState(name, "goal", {"u": "pending"}))
+            store.record(replace(state, status=status), "update")
+            os.utime(root / name / "state.json", ns=(100, 100))
+        backlog = root / "z"
+        backlog.mkdir()
+        (backlog / "backlog_state.json").write_text(json.dumps({"status": "stopped", "results": []}))
+        os.utime(backlog / "backlog_state.json", ns=(200, 200))
+        # A run snapshot wins over a backlog snapshot in the same directory.
+        (root / "f" / "backlog_state.json").write_text(json.dumps({"status": "failed"}))
+        (root / "ignored").mkdir()
+        (root / "ignored" / "nested").mkdir()
+        result = summarize_portfolio(root)
+        self.assertEqual({k: result[k] for k in ("total", "passed", "running", "failed")},
+                         {"total": 7, "passed": 1, "running": 2, "failed": 4})
+        self.assertEqual(result["recent_items"], [
+            {"directory": "z", "kind": "backlog", "status": "stopped"},
+            *[{"directory": name, "kind": "run", "status": status} for name, status in
+              (("a", "pending"), ("b", "running"), ("c", "failed"), ("d", "blocked"))]])
+        self.assertEqual(result["pending_approvals"], 0)
+        json.dumps(result, allow_nan=False)
+
+    def test_portfolio_approval_sources_are_read_only_and_deduplicated(self):
+        root = self.root / "portfolio"
+        backlog = root / "backlog"
+        backlog.mkdir(parents=True)
+        (backlog / "backlog_state.json").write_text(json.dumps({"status": "running",
+            "results": [{"run_id": "child"}, {"run_id": "child"}, {"run_id": "../outside"},
+                        {"run_id": "escape"}], "current_run_id": "current"}))
+        outside = self.root / "outside"
+        outside.mkdir()
+        (backlog / "escape").symlink_to(outside, target_is_directory=True)
+        for directory in (backlog, backlog / "child", backlog / "current", outside):
+            directory.mkdir(exist_ok=True)
+            Approvals(directory / "approvals.sqlite").request(
+                str(directory), scope="local", reason="consent", rule="R8", actor="worker")
+        external = self.root / "external.sqlite"
+        Approvals(external).request("external", scope="local", reason="consent", rule="R8", actor="worker")
+        before = {p: p.read_bytes() for p in self.root.rglob("*.sqlite")}
+        self.assertEqual(summarize_portfolio(root)["pending_approvals"], 3)
+        self.assertEqual(summarize_portfolio(root, records_db=external)["pending_approvals"], 1)
+        self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*.sqlite")})
 
     def test_status_state_usage_and_approvals(self):
         zero = {"input_tokens": 0, "cached_input_tokens": 0,
