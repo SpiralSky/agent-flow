@@ -16,6 +16,19 @@ from .state import StateStore
 _USAGE_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
 
 
+def _read_usage(path):
+    usage = load_json(path.read_text(encoding="utf-8"))
+    if not isinstance(usage, dict):
+        raise ValidationError(f"{path}: expected an object")
+    totals = {}
+    for field in _USAGE_FIELDS:
+        value = usage.get(field, 0)
+        if type(value) is not int or value < 0:
+            raise ValidationError(f"{path}: {field} must be a nonnegative integer")
+        totals[field] = value
+    return totals
+
+
 def summarize_run(run_dir, *, records_db=None):
     """Summarize the latest durable state and artifacts in a run directory."""
     directory = Path(run_dir)
@@ -26,24 +39,27 @@ def summarize_run(run_dir, *, records_db=None):
             continue
         usage_path = attempt / "usage.json"
         try:
-            usage = load_json(usage_path.read_text(encoding="utf-8"))
+            usage = _read_usage(usage_path)
         except FileNotFoundError:
             continue
-        if not isinstance(usage, dict):
-            raise ValidationError(f"{usage_path}: expected an object")
         for field in _USAGE_FIELDS:
-            value = usage.get(field, 0)
-            if type(value) is not int or value < 0:
-                raise ValidationError(f"{usage_path}: {field} must be a nonnegative integer")
-            totals[field] += value
+            totals[field] += usage[field]
+
+    try:
+        planner_totals = _read_usage(directory / "planner_usage.json")
+    except FileNotFoundError:
+        planner_totals = None
 
     database = Path(records_db).expanduser() if records_db is not None else directory / "records.sqlite"
     if records_db is None and not database.exists():
         counts = {}
     else:
         counts = summarize_records(database)["record_counts"]
-    return {"status": state.status, "unit_statuses": state.unit_statuses,
-            "token_totals": totals, "record_counts": counts}
+    report = {"status": state.status, "unit_statuses": state.unit_statuses,
+              "token_totals": totals, "record_counts": counts}
+    if planner_totals is not None:
+        report["planner_token_totals"] = planner_totals
+    return report
 
 
 def summarize_records(db_path):
