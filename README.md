@@ -30,8 +30,23 @@ input or an operational error. Write overlaps are reported by
 `validate-manifest` for scheduling.
 `check-host` reports the live 0.5 and 4 GiB default thresholds per worker.
 
-`report` prints a JSON run summary containing the latest status and unit
-statuses, token totals across attempts, and record counts by kind. `approvals`
+`report` prints a JSON run summary with `status`, `unit_statuses`,
+`token_totals` across attempts, and `record_counts` by kind. By default, runs
+store records in `<run-dir>/records.sqlite`. Pass `--records-db PATH` to `run`
+to use a shared database, and pass the same option to `report` to count its
+records. Shared database counts include all runs in that database; report
+state and usage still come from the selected run directory.
+
+Inspect a records database read-only with:
+
+```bash
+agent-flow records /path/to/records.sqlite
+```
+
+Its JSON contains `record_counts` by kind and distinct journal `run_ids` in
+most-recent insertion order. `report` and `records` open databases read-only.
+
+`approvals`
 prints the JSON list of requests persisted in `<run-dir>/approvals.sqlite`;
 use a request's `request_id` with `approve` to respond. Specify exactly one of
 the mutually exclusive `--allow` and `--deny` flags and provide the required
