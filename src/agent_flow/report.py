@@ -7,8 +7,12 @@ import json
 import sqlite3
 import sys
 from contextlib import closing
+from collections import Counter
+from datetime import UTC, datetime
 from pathlib import Path
 
+from .approvals import Approvals
+from .records import stable_id
 from .schema import ValidationError, load_json
 from .state import StateStore
 
@@ -29,10 +33,7 @@ def _read_usage(path):
     return totals
 
 
-def summarize_run(run_dir, *, records_db=None):
-    """Summarize the latest durable state and artifacts in a run directory."""
-    directory = Path(run_dir)
-    state = StateStore(directory / "state.json").inspect()
+def _usage_totals(directory):
     totals = dict.fromkeys(_USAGE_FIELDS, 0)
     for attempt in directory.glob("attempt-*"):
         if not attempt.is_dir():
@@ -50,6 +51,14 @@ def summarize_run(run_dir, *, records_db=None):
     except FileNotFoundError:
         planner_totals = None
 
+    return totals, planner_totals
+
+
+def summarize_run(run_dir, *, records_db=None):
+    """Summarize the latest durable state and artifacts in a run directory."""
+    directory = Path(run_dir)
+    state = StateStore(directory / "state.json").inspect()
+    totals, planner_totals = _usage_totals(directory)
     database = Path(records_db).expanduser() if records_db is not None else directory / "records.sqlite"
     if records_db is None and not database.exists():
         counts = {}
@@ -60,6 +69,54 @@ def summarize_run(run_dir, *, records_db=None):
     if planner_totals is not None:
         report["planner_token_totals"] = planner_totals
     return report
+
+
+def run_status(run_dir, records_db=None):
+    """Return a read-only overview of a run and its outstanding approvals."""
+    directory = Path(run_dir)
+    try:
+        state = StateStore(directory / "state.json").inspect()
+    except FileNotFoundError:
+        status, counts = "planning", {}
+    else:
+        status = state.status
+        counts = dict(Counter(state.unit_statuses.values()))
+    worker, planner = _usage_totals(directory)
+    totals = {field: worker[field] + (planner[field] if planner is not None else 0)
+              for field in _USAGE_FIELDS}
+    return {"status": status, "unit_counts": counts, "token_totals": totals,
+            "pending_approvals": _pending_approvals(directory / "approvals.sqlite")}
+
+
+def _pending_approvals(database):
+    if not database.exists():
+        return 0
+    try:
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            rows = tuple(db.execute("SELECT kind, id, payload FROM history"))
+        records = {key: json.loads(payload) for _, key, payload in rows}
+        preferences = [(datetime.fromisoformat(records[key]["at"]), key, records[key])
+                       for kind, key, _ in rows if kind == "preference"]
+        now = datetime.now(UTC)
+        pending = 0
+        for kind, key, _ in rows:
+            if kind != "request":
+                continue
+            request = records[key]
+            request_id = request["request_id"]
+            if (stable_id("response", request_id) in records
+                    or Approvals._expired(request, now)
+                    or stable_id("audit", request_id) in records):
+                continue
+            matching = [item for item in preferences if item[2]["scope"] == request["scope"]]
+            if matching:
+                selected = max(matching)[2]
+                if selected["action"] != "allow" or not request["explicit"]:
+                    continue
+            pending += 1
+        return pending
+    except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+        raise ValidationError(f"{database}: {exc}") from exc
 
 
 def summarize_records(db_path):
