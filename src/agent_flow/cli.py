@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 from dataclasses import asdict
@@ -15,8 +16,8 @@ from .approvals import Approvals
 from .codex import CodexConfig, CodexProcesses, codex_planner
 from .harness import MEMORY_KIB, check_contracts, detect_write_conflicts, mem_available_kib
 from .manager import run_goal
-from .records import stable_id
-from .report import summarize_run
+from .records import Records, stable_id
+from .report import summarize_records, summarize_run
 from .runner import Verification
 from .schema import Goal, PlanManifest, ValidationError, _identifier
 from .state import StateStore
@@ -75,7 +76,8 @@ def _run(args):
 
     managed = run_goal(repo, directory, run_id, goal, planner=planner,
                        processes=CodexProcesses(config), verify=verify,
-                       worker_model=args.model, worker_effort=args.effort)
+                       worker_model=args.model, worker_effort=args.effort,
+                       records=Records(args.records_db.expanduser()) if args.records_db is not None else None)
     run = managed.run
     summary = {"status": run.state.status, "commit": run.commit,
                "integration_repo": str(run.integration_repo),
@@ -97,6 +99,9 @@ def main(argv: list[str] | None = None) -> int:
     state.add_argument("state_path", type=Path)
     report = commands.add_parser("report", help="summarize a run")
     report.add_argument("run_dir", type=Path)
+    report.add_argument("--records-db", type=Path)
+    records = commands.add_parser("records", help="summarize a records database")
+    records.add_argument("db_path", type=Path)
     approvals = commands.add_parser("approvals", help="list approval requests")
     approvals.add_argument("run_dir", type=Path)
     approve = commands.add_parser("approve", help="respond to an approval request")
@@ -111,6 +116,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--repo", required=True, type=Path)
     run.add_argument("--run-dir", required=True, type=Path)
     run.add_argument("--run-id")
+    run.add_argument("--records-db", type=Path)
     goal = run.add_mutually_exclusive_group(required=True)
     goal.add_argument("--goal")
     goal.add_argument("--goal-file", type=Path)
@@ -147,7 +153,10 @@ def main(argv: list[str] | None = None) -> int:
             case "inspect-state":
                 result = StateStore(args.state_path).inspect().to_dict()
             case "report":
-                print(json.dumps(summarize_run(args.run_dir), sort_keys=True, separators=(",", ":")))
+                print(json.dumps(summarize_run(args.run_dir, records_db=args.records_db), sort_keys=True, separators=(",", ":")))
+                return 0
+            case "records":
+                print(json.dumps(summarize_records(args.db_path), sort_keys=True, separators=(",", ":")))
                 return 0
             case "approvals":
                 result = Approvals(args.run_dir / "approvals.sqlite").requests()
@@ -162,6 +171,6 @@ def main(argv: list[str] | None = None) -> int:
                 }}
         print(json.dumps(result, sort_keys=True))
         return 0
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         print(f"agent-flow: {exc}", file=sys.stderr)
         return 2
