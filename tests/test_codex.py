@@ -145,6 +145,7 @@ class CodexTests(unittest.TestCase):
         self.assertIn("identify existing code and tests", prompt)
         self.assertIn("each file to at most one unit", prompt)
         self.assertIn("explicit dependencies when work must be ordered", prompt)
+        self.assertIn("Never require a unit in active_rules or its objective to invoke a file created by a parallel sibling unit.", prompt)
         self.assertNotIn("Repository files:", _planner_prompt(self.goal, decision))
 
     def test_planner_inventory_sorted_capped_and_from_head(self):

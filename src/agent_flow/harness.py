@@ -18,8 +18,8 @@ HEAVY_HIGH_KIB = 8 * 1024 * 1024
 R8 = """R8 Worker Contingency Playbook
 1. If a safe local workaround stays within owned files and preserves the contract,
    adapt and emit plan_deviation with evidence.
-2. If the contract breaks or an unowned file must change, commit any independent
-   passing work, mark only this unit blocked_contract_mismatch with evidence,
+2. If the contract breaks or an unowned file must change, leave any independent passing work in the working tree (the harness captures and commits it; do not run git commit),
+   mark only this unit blocked_contract_mismatch with evidence,
    and exit cleanly.
 3. If a security, sudo, external-action, or paid-spend boundary is reached,
    hard stop and escalate before taking the action.
@@ -182,6 +182,10 @@ def _provided_symbols(tree: ast.Module) -> set[str]:
     symbols = set()
     function_types = (ast.FunctionDef, ast.AsyncFunctionDef)
     for node in tree.body:
+        if isinstance(node, ast.Assign):
+            symbols.update(target.id for target in node.targets if isinstance(target, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            symbols.add(node.target.id)
         if isinstance(node, function_types + (ast.ClassDef,)):
             symbols.add(node.name)
         if isinstance(node, ast.ClassDef):
@@ -193,7 +197,7 @@ def _provided_symbols(tree: ast.Module) -> set[str]:
 def check_contracts(
     repo: str | Path, contracts: tuple[ContractSpec, ...],
 ) -> tuple[ContractFailure, ...]:
-    """Compile without imports and check top-level definitions and direct methods."""
+    """Compile without imports and check top-level symbols and direct methods."""
     if not contracts:
         return ()
     failures = []

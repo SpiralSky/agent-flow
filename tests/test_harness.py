@@ -55,6 +55,7 @@ class HarnessTests(unittest.TestCase):
         self.assertNotIn("\nafter", prompt)
         for item in (*RULES, R8, "Service.run", "service.py"):
             self.assertIn(item, prompt)
+        self.assertIn("leave any independent passing work in the working tree (the harness captures and commits it; do not run git commit)", R8)
         with self.assertRaises(ValidationError):
             build_prompt(self.repo, TaskUnit("a", "x", (), (FileSlice("input.txt", 9),)), RULES)
         with self.assertRaises(ValidationError):
@@ -84,18 +85,22 @@ class HarnessTests(unittest.TestCase):
     def test_gate_checks_definitions_without_imports_or_repo_artifacts(self):
         (self.repo / "ok.py").write_text(
             "raise RuntimeError('must never import')\n"
+            "first = second = 1\n"
+            "annotated: int = 2\n"
+            "unpacked, other = (1, 2)\n"
+            "if True:\n    conditional = 1\n"
             "class Service:\n    async def run(self): pass\n"
             "def entry():\n    def nested(): pass\n"
         )
-        contracts = (ContractSpec("ok.py", ("Service", "Service.run", "entry")),)
+        contracts = (ContractSpec("ok.py", ("Service", "Service.run", "entry", "first", "second", "annotated")),)
         self.assertEqual(check_contracts(self.repo, contracts), ())
         self.assertEqual(sorted(path.name for path in self.repo.iterdir()), ["ok.py"])
         (self.repo / "syntax.py").write_text("return 1\n")
         failures = check_contracts(self.repo, (
-            ContractSpec("ok.py", ("nested", "Service.missing")),
+            ContractSpec("ok.py", ("nested", "Service.missing", "unpacked", "conditional")),
             ContractSpec("syntax.py"), ContractSpec("missing.py"),
         ))
-        self.assertIn("missing provides: nested, Service.missing", failures[0].reason)
+        self.assertIn("missing provides: nested, Service.missing, unpacked, conditional", failures[0].reason)
         self.assertIn("outside function", failures[1].reason)
         self.assertEqual(failures[2].path, "missing.py")
 

@@ -103,6 +103,7 @@ def _planner_prompt(goal: Goal, decision: Decision, *, repo_files: tuple[tuple[s
         "Use repository files to identify existing code and tests before assigning work. "
         "Assign each file to at most one unit to avoid overlapping writes. "
         "Choose focused units with explicit dependencies when work must be ordered. "
+        "Never require a unit in active_rules or its objective to invoke a file created by a parallel sibling unit. "
         "Any documentation or test unit that verifies a newly added CLI command or "
         "symbol must list the implementing unit's ID in depends_on."
     )
