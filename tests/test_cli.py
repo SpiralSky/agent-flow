@@ -119,6 +119,45 @@ class CLITests(unittest.TestCase):
                 "records_db": Path("db"), "auth_source": Path("auth"), "codex_bin": "binary",
                 "notify_queue": Path("queue.json")})
 
+    def test_backlog_directory_options_are_independent(self):
+        spec = self.repo / "spec.json"
+        default_work = spec.with_name(spec.name + ".runs")
+        for flags, expected_repo, expected_work in (
+                ([], Path.cwd(), default_work),
+                (["--repo", "repository"], Path("repository"), default_work),
+                (["--work-dir", "work"], Path.cwd(), Path("work")),
+                (["--repo", "repository", "--work-dir", "work"], Path("repository"), Path("work"))):
+            with self.subTest(flags=flags), patch("agent_flow.cli.load_backlog", return_value=()), \
+                    patch("agent_flow.cli.run_backlog", return_value={"status": "passed"}) as run:
+                self.assertEqual(self.cli("backlog", spec, *flags).returncode, 0)
+                self.assertEqual(run.call_args.args, (expected_repo, expected_work, ()))
+
+    def test_status_backlog_snapshot_and_run_precedence(self):
+        directory = self.repo / "backlog"
+        directory.mkdir()
+        snapshot = directory / "backlog_state.json"
+        contents = '{ "status": "running", "current_run_id": "caf\u00e9" }\n'
+        snapshot.write_text(contents, encoding="utf-8")
+        database = self.repo / "missing" / "records.sqlite"
+        before = {p.relative_to(self.repo): p.read_bytes() for p in self.repo.rglob("*") if p.is_file()}
+        with patch("agent_flow.cli.run_status") as run_status:
+            result = self.cli("status", directory, "--records-db", database)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, json.dumps(json.loads(contents), sort_keys=True,
+                                                       separators=(",", ":")) + "\n")
+            run_status.assert_not_called()
+        self.assertEqual({p.relative_to(self.repo): p.read_bytes() for p in self.repo.rglob("*") if p.is_file()}, before)
+        (directory / "state.json").write_text("{}", encoding="utf-8")
+        with patch("agent_flow.cli.run_status", return_value={"status": "pending"}) as run_status:
+            result = self.cli("status", directory, "--records-db", database)
+            self.assertEqual(json.loads(result.stdout), {"status": "pending"})
+            run_status.assert_called_once_with(directory, records_db=database)
+        snapshot.unlink()
+        (directory / "state.json").unlink()
+        with patch("agent_flow.cli.run_status", return_value={"status": "planning"}) as run_status:
+            self.assertEqual(self.cli("status", directory, "--records-db", database).returncode, 0)
+            run_status.assert_called_once_with(directory, records_db=database)
+
     def test_environment_delivery_and_resume(self):
         repo, run_dir, args = self.run_command("value.py", "def value(): return 0\n", "def value(): return 42\n")
         binary = self.repo / "fake-codex"

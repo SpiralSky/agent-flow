@@ -298,6 +298,8 @@ def main(argv: list[str] | None = None) -> int:
     batch.add_argument("--codex-bin")
     backlog = commands.add_parser("backlog", help="run a backlog of goals")
     backlog.add_argument("spec", type=Path)
+    backlog.add_argument("--repo", type=Path)
+    backlog.add_argument("--work-dir", type=Path)
     backlog.add_argument("--auto-apply", action="store_true")
     backlog.add_argument("--continue-on-failure", action="store_true")
     backlog.add_argument("--records-db", type=Path)
@@ -347,7 +349,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(result, sort_keys=True, separators=(",", ":")))
                 return int(result["failed"] > 0)
             case "backlog":
-                result = run_backlog(Path.cwd(), args.spec.with_name(args.spec.name + ".runs"),
+                result = run_backlog(args.repo if args.repo is not None else Path.cwd(),
+                                     args.work_dir if args.work_dir is not None else args.spec.with_name(args.spec.name + ".runs"),
                                      load_backlog(args.spec), auto_apply=args.auto_apply,
                                      stop_on_failure=not args.continue_on_failure,
                                      records_db=args.records_db, auth_source=args.auth_source,
@@ -382,7 +385,12 @@ def main(argv: list[str] | None = None) -> int:
             case "diff":
                 return _diff(args)
             case "status":
-                print(json.dumps(run_status(args.run_dir, records_db=args.records_db), sort_keys=True, separators=(",", ":")))
+                snapshot = args.run_dir / "backlog_state.json"
+                if not (args.run_dir / "state.json").exists() and snapshot.exists():
+                    result = json.loads(snapshot.read_text(encoding="utf-8"))
+                else:
+                    result = run_status(args.run_dir, records_db=args.records_db)
+                print(json.dumps(result, sort_keys=True, separators=(",", ":")))
                 return 0
             case "records":
                 print(json.dumps(summarize_records(args.db_path), sort_keys=True, separators=(",", ":")))
