@@ -163,6 +163,80 @@ def _pending_approvals(database):
         raise ValidationError(f"{database}: {exc}") from exc
 
 
+
+def format_digest(run_dir, *, records_db=None):
+    """Format a compact, read-only digest of a run or backlog snapshot."""
+    directory = Path(run_dir)
+    if not directory.is_dir():
+        raise FileNotFoundError(f"directory does not exist: {directory}")
+    # Match report's explicit database convention, including errors for missing databases.
+    if records_db is not None:
+        summarize_records(records_db)
+
+    reasons = []
+    estimated = actual = 0.0
+    has_estimate = has_actual = False
+    pending = 0
+
+    def collect(child, prefix=""):
+        nonlocal estimated, actual, has_estimate, has_actual, pending
+        pending += _pending_approvals(child / "approvals.sqlite")
+        store = StateStore(child / "state.json")
+        events = [event.to_dict() for event in store.events()]
+        timing, _, _ = _timing_details(events)
+        if any(item["event"] == "launch_intent" and item.get("unit_id") is not None
+               and type(item.get("data", {}).get("eta_seconds")) in (int, float)
+               for item in events):
+            estimated += timing["estimated_seconds"]
+            has_estimate = True
+        if any(item.get("unit_id") is not None
+               and isinstance(item.get("data", {}).get("attempt_id"), str)
+               and type(item.get("data", {}).get("elapsed_seconds")) in (int, float)
+               for item in events):
+            actual += timing["elapsed_seconds"]
+            has_actual = True
+        for item in events:
+            if item["event"] in {"worker_failure", "r8_contract_blocked", "integration_blocked",
+                                  "partial_integrated", "approval_closed", "admission_blocked"}:
+                reason = item.get("data", {}).get("reason")
+                if isinstance(reason, str) and reason:
+                    text = f"{prefix}{reason}"
+                    if text not in reasons:
+                        reasons.append(text)
+
+    snapshot = directory / "backlog_state.json"
+    if snapshot.exists():
+        backlog = load_json(snapshot.read_text(encoding="utf-8"))
+        lines = [f"Status: {backlog['status']}",
+                 f"Goals: {backlog['total']} total, {backlog['passed']} passed, "
+                 f"{backlog['skipped']} skipped, {backlog['failed']} failed"]
+        for result in backlog["results"]:
+            run_id = result["run_id"]
+            error = result.get("error")
+            if isinstance(error, str) and error:
+                reasons.append(f"{run_id}: {error}")
+            # Backlog run IDs are directory names, never paths outside the work directory.
+            if isinstance(run_id, str) and run_id not in {"", ".", ".."} and Path(run_id).name == run_id:
+                collect(directory / run_id, f"{run_id}: ")
+    else:
+        try:
+            state = StateStore(directory / "state.json").inspect()
+        except FileNotFoundError:
+            status, counts = "planning", {}
+        else:
+            status, counts = state.status, Counter(state.unit_statuses.values())
+        counts_text = ", ".join(f"{count} {name}" for name, count in sorted(counts.items()))
+        lines = [f"Status: {status}", f"Units: {sum(counts.values())} total" +
+                 (f", {counts_text}" if counts_text else "")]
+        collect(directory)
+    if has_estimate or has_actual:
+        estimate = f"{estimated:g}" if has_estimate else "unavailable"
+        elapsed = f"{actual:g}" if has_actual else "unavailable"
+        lines.append(f"Seconds: {estimate} estimated, {elapsed} actual")
+    lines.append(f"Pending approvals: {pending}")
+    lines.extend(f"Reason: {reason}" for reason in reasons)
+    return "\n".join(lines)
+
 def summarize_records(db_path):
     """Summarize all records and journal run IDs in insertion recency order."""
     database = Path(db_path).expanduser()

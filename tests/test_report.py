@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_flow.approvals import Approvals
-from agent_flow.report import eta_multiplier, calibrate_eta, run_status, summarize_history, summarize_run
+from agent_flow.report import format_digest, eta_multiplier, calibrate_eta, run_status, summarize_history, summarize_run
 from agent_flow.records import Records
 from agent_flow.schema import RunState, ValidationError
 from agent_flow.state import StateStore
@@ -354,6 +354,61 @@ class ReportTests(unittest.TestCase):
                           if event.event == "launch_intent")
             self.assertEqual(launch["eta_multiplier"], expected)
             self.assertEqual(launch["repo_key"], repo_key)
+
+    def test_digest_run_timing_reasons_and_read_only(self):
+        state = self.store.record(self.initial, "launch_intent", unit_id="first",
+                                  data={"attempt_id": "a", "eta_seconds": 12})
+        state = self.store.record(state, "worker_failure", unit_id="first",
+                                  data={"attempt_id": "a", "elapsed_seconds": 3, "reason": "timeout"})
+        self.store.record(replace(state, status="blocked"), "approval_closed", unit_id="second",
+                          data={"reason": "denied"})
+        approvals = Approvals(self.run_dir / "approvals.sqlite")
+        approvals.request("one", scope="local", reason="consent", rule="R8", actor="worker")
+        before = {p: p.read_bytes() for p in self.run_dir.iterdir() if p.is_file()}
+        digest = format_digest(self.run_dir)
+        self.assertIn("Status: blocked", digest)
+        self.assertIn("Units: 2 total, 2 pending", digest)
+        self.assertIn("Seconds: 12 estimated, 3 actual", digest)
+        self.assertIn("Pending approvals: 1", digest)
+        self.assertIn("Reason: timeout", digest)
+        self.assertIn("Reason: denied", digest)
+        self.assertEqual(before, {p: p.read_bytes() for p in self.run_dir.iterdir() if p.is_file()})
+        with self.assertRaises(ValidationError):
+            format_digest(self.run_dir, records_db=self.root / "missing.sqlite")
+        self.assertFalse((self.root / "missing.sqlite").exists())
+
+    def test_digest_backlog_incomplete_children(self):
+        work = self.root / "backlog"
+        work.mkdir()
+        snapshot = {"status": "running", "total": 3, "passed": 0, "skipped": 0, "failed": 1,
+                    "results": [{"run_id": "a", "status": "failed", "error": "apply broke"},
+                                {"run_id": "b", "status": "not_run", "error": None},
+                                {"run_id": "c", "status": "not_run", "error": None}]}
+        (work / "backlog_state.json").write_text(json.dumps(snapshot))
+        child = StateStore(work / "a" / "state.json")
+        state = child.initialize(RunState("a", "goal", {"u": "pending"}))
+        state = child.record(state, "launch_intent", unit_id="u", data={"attempt_id": "x", "eta_seconds": 5})
+        child.record(state, "integration_blocked", unit_id="u", data={"reason": "conflict"})
+        (work / "b").mkdir()
+        Approvals(work / "b" / "approvals.sqlite").request(
+            "one", scope="local", reason="consent", rule="R8", actor="worker")
+        before = {p: p.read_bytes() for p in work.rglob("*") if p.is_file()}
+        digest = format_digest(work)
+        self.assertIn("Goals: 3 total, 0 passed, 0 skipped, 1 failed", digest)
+        self.assertIn("Seconds: 5 estimated, unavailable actual", digest)
+        self.assertIn("Pending approvals: 1", digest)
+        self.assertIn("Reason: a: apply broke", digest)
+        self.assertIn("Reason: a: conflict", digest)
+        self.assertEqual(before, {p: p.read_bytes() for p in work.rglob("*") if p.is_file()})
+        self.assertFalse((work / "c").exists())
+
+    def test_digest_without_timing_and_missing_directory(self):
+        digest = format_digest(self.run_dir)
+        self.assertNotIn("Seconds:", digest)
+        self.assertIn("Pending approvals: 0", digest)
+        with self.assertRaisesRegex(FileNotFoundError, "directory does not exist"):
+            format_digest(self.root / "missing")
+        self.assertFalse((self.root / "missing").exists())
 
     def test_missing_run_returns_cli_error(self):
         missing = self.root / "missing"
