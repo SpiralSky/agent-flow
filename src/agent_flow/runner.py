@@ -223,6 +223,12 @@ class LocalGit:
     def revision(self, repo, rev="HEAD"):
         return self._git(repo, "rev-parse", "--verify", rev).stdout.decode().strip()
 
+    def root_commit(self, repo):
+        roots = self._git(repo, "rev-list", "--max-parents=0", "HEAD").stdout.decode().splitlines()
+        if not roots:
+            raise GitError("repository has no root commit")
+        return min(roots)
+
     def pin(self, repo):
         root = self._git(repo, "rev-parse", "--show-toplevel").stdout.decode().strip()
         if Path(root).resolve() != repo:
@@ -385,7 +391,8 @@ class Runner:
                  verify: Verifier, *, git: Git | None = None, policy: DecisionPolicy | None = None,
                  approvals: Approvals | None = None, limits=Limits(), meminfo="/proc/meminfo",
                  clock=time.monotonic, sleep=time.sleep, launcher_path=os.defpath,
-                 run_context=None, verify_partial=None, worker_model=None, worker_effort=None):
+                 run_context=None, verify_partial=None, worker_model=None, worker_effort=None,
+                 eta_calibrator=None):
         self.repo = Path(repo).resolve(strict=True)
         self.directory = Path(run_dir).resolve()
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -398,6 +405,12 @@ class Runner:
         self.verify = verify
         self.verify_partial = verify_partial
         self.git = LocalGit() if git is None else git
+        self.eta_calibrator = eta_calibrator
+        try:
+            root_commit = getattr(self.git, "root_commit", None)
+            self.repository_id = root_commit(self.repo) if callable(root_commit) else None
+        except (GitError, OSError, ValueError):
+            self.repository_id = None
         self.policy = policy or DecisionPolicy(manifest.goal.tradeoff)
         if self.policy.tradeoff != manifest.goal.tradeoff:
             raise ValidationError("execution policy tradeoff disagrees with the goal")
@@ -536,12 +549,18 @@ class Runner:
     def _launch_intent(self, unit, history, *, reason="", guidance=""):
         starts = [event for event in history if event.event == "launch_intent"]
         attempt_id = stable_id("attempt", (self.run_id, unit.unit_id, len(starts) + 1))
-        eta = self.etas[unit.unit_id]
+        raw_eta = self.etas[unit.unit_id]
+        multiplier = (self.eta_calibrator(self.repository_id, unit.model, unit.effort)
+                      if self.eta_calibrator is not None and self.repository_id is not None else 1.0)
+        if type(multiplier) not in (int, float) or not math.isfinite(multiplier) or multiplier <= 0:
+            raise ValidationError("ETA calibration multiplier must be positive and finite")
+        eta = raw_eta if multiplier == 1.0 else max(30.0, raw_eta * multiplier)
         self._record(
             "launch_intent", unit, "running", attempt_id=attempt_id,
             base=self.base if self.manifest.mode == "pick_best" else self._current(),
             guidance=guidance, reason=reason, model=unit.model, effort=unit.effort,
-            tags=json.dumps(unit.tags, sort_keys=True), eta_seconds=eta,
+            tags=json.dumps(unit.tags, sort_keys=True), repository_id=self.repository_id,
+            raw_eta_seconds=raw_eta, eta_multiplier=multiplier, eta_seconds=eta,
             deadline_seconds=self.policy.deadline_seconds(eta),
             reserved_kib=self.limits.heavy_kib if unit.resource_class == "heavy" else MEMORY_KIB["light"],
         )

@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from agent_flow.runner import Limits, LocalProcesses, Observation, Runner, Verification
+from agent_flow.runner import GitError, Limits, LocalGit, LocalProcesses, Observation, Runner, Verification
 from agent_flow.schema import ContractSpec, Goal, PlanManifest, TaskUnit
 from test_smoke_cross_repo import RULES, SimulatedCrash, create_repo, git, worker
 
@@ -32,6 +32,44 @@ class FakeProcesses:
 class RunnerTests(unittest.TestCase):
     def test_default_tool_timeout(self):
         self.assertEqual(Limits().tool_seconds, 180)
+
+    def test_root_commit_is_stable_across_clones(self):
+        clone = self.root / "clone"
+        git(self.root, "clone", str(self.repo), str(clone))
+        original = LocalGit().root_commit(self.repo)
+        (clone / "file.py").write_text("VALUE = 1\n")
+        git(clone, "add", "file.py")
+        git(clone, "-c", "user.name=test", "-c", "user.email=test@example.com",
+            "commit", "-m", "next")
+        self.assertEqual(LocalGit().root_commit(clone), original)
+
+    def test_calibration_and_lookup_fallback(self):
+        for name, multiplier, expected in (("neutral", 1.0, 10), ("floor", 2.0, 30),
+                                           ("scaled", 4.0, 40)):
+            with self.subTest(name=name):
+                calls = []
+                processes = FakeProcesses(lambda _, now: Observation(now, now, 0))
+                runner = self.runner((TaskUnit("a", "work", (), eta_seconds=10),), processes,
+                                     path=name)
+                runner.eta_calibrator = lambda *args: calls.append(args) or multiplier
+                runner.run()
+                data = next(e.data for e in runner.store.events() if e.event == "launch_intent")
+                self.assertEqual(calls, [(LocalGit().root_commit(self.repo), data["model"], data["effort"])])
+                self.assertEqual((data["raw_eta_seconds"], data["eta_multiplier"], data["eta_seconds"]),
+                                 (10, multiplier, expected))
+                self.assertEqual(data["deadline_seconds"], runner.policy.deadline_seconds(expected))
+        class BrokenGit(LocalGit):
+            def root_commit(self, repo):
+                raise GitError("lookup failed")
+        processes = FakeProcesses(lambda _, now: Observation(now, now, 0))
+        runner = Runner(self.repo, self.root / "failure", PlanManifest(self.goal,
+                        (TaskUnit("a", "work", (), eta_seconds=10),), RULES), "failure",
+                        processes, lambda *_: Verification(True, "passed"), git=BrokenGit(),
+                        meminfo=self.meminfo, eta_calibrator=lambda *_: self.fail("unexpected lookup"))
+        runner.run()
+        data = next(e.data for e in runner.store.events() if e.event == "launch_intent")
+        self.assertIsNone(data["repository_id"])
+        self.assertEqual(data["eta_seconds"], 10)
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
