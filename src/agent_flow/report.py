@@ -56,23 +56,41 @@ def _usage_totals(directory):
     return totals, planner_totals
 
 
-def _timing(events):
-    """Aggregate initial estimates and one observed duration per attempt."""
+def _timing_details(events):
+    """Collect initial launch metadata and one observed duration per attempt."""
     launches = {}
     attempts = {}
     for item in sorted(events, key=lambda event: event["sequence"]):
         data = item.get("data", {})
         unit = item.get("unit_id")
         if item["event"] == "launch_intent" and unit is not None:
-            launches.setdefault(unit, data.get("eta_seconds"))
+            launches.setdefault(unit, data)
         elapsed = data.get("elapsed_seconds")
         attempt = data.get("attempt_id")
         if (unit is not None and isinstance(attempt, str)
                 and type(elapsed) in (int, float)):
             attempts.setdefault((unit, attempt), elapsed)
-    estimates = [value for value in launches.values() if type(value) in (int, float)]
+    estimates = [data.get("eta_seconds") for data in launches.values()
+                 if type(data.get("eta_seconds")) in (int, float)]
+    units = {}
+    for unit in dict.fromkeys([*launches, *(unit for unit, _ in attempts)]):
+        data = launches.get(unit, {})
+        units[unit] = {
+            "raw_eta_seconds": data.get("raw_eta_seconds", data.get("eta_seconds")),
+            "eta_seconds": data.get("eta_seconds"),
+            "eta_multiplier": data.get("eta_multiplier", 1.0),
+            "elapsed_seconds": round(sum((elapsed for (name, _), elapsed in attempts.items()
+                                           if name == unit), 0.0), 2),
+            "repo_key": data.get("repo_key"),
+        }
     return {"estimated_seconds": round(sum(estimates, 0.0), 2),
-            "elapsed_seconds": round(sum(attempts.values(), 0.0), 2)}, bool(estimates or attempts)
+            "elapsed_seconds": round(sum(attempts.values(), 0.0), 2)}, bool(estimates or attempts), units
+
+
+def _timing(events):
+    """Aggregate initial estimates and one observed duration per attempt."""
+    timing, has_timing, _ = _timing_details(events)
+    return timing, has_timing
 
 
 def summarize_run(run_dir, *, records_db=None):
@@ -88,9 +106,10 @@ def summarize_run(run_dir, *, records_db=None):
         counts = summarize_records(database)["record_counts"]
     report = {"status": state.status, "unit_statuses": state.unit_statuses,
               "token_totals": totals, "record_counts": counts}
-    timing, has_timing = _timing(event.to_dict() for event in store.events())
+    timing, has_timing, unit_timings = _timing_details(event.to_dict() for event in store.events())
     if has_timing:
         report["timing"] = timing
+        report["unit_timings"] = unit_timings
     if planner_totals is not None:
         report["planner_token_totals"] = planner_totals
     return report
