@@ -69,6 +69,68 @@ class CLITests(unittest.TestCase):
             code = main(list(map(str, args)))
         return subprocess.CompletedProcess(args, code, stdout.getvalue(), stderr.getvalue())
 
+    def apply_fixture(self, status="passed"):
+        target = create_repo(self.repo, "apply-target", {"file.txt": "base\n"})
+        run = self.repo / "apply-run"
+        run.mkdir()
+        integration = run / "integration"
+        subprocess.run(["git", "clone", "-q", str(target), str(integration)], check=True)
+        (integration / "file.txt").write_text("accepted\n")
+        git(integration, "commit", "-qam", "accepted")
+        git(integration, "branch", "agent-flow-accepted")
+        StateStore(run / "state.json").initialize(RunState("run", "goal", {}, status=status))
+        (run / "run_config.json").write_text(json.dumps({"repo": str(target)}))
+        fetch_head = target / ".git" / "FETCH_HEAD"
+        fetch_head.write_text("sentinel\n")
+        return target, run, integration, fetch_head
+
+    def test_apply_dry_run_apply_and_idempotence(self):
+        target, run, integration, fetch_head = self.apply_fixture()
+        before = git(target, "rev-parse", "HEAD")
+        accepted = git(integration, "rev-parse", "agent-flow-accepted")
+        for options in ((), ("--repo", target)):
+            result = self.cli("apply", run, "--dry-run", *options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            expected = {"applied": False, "dry_run": True, "already_applied": False,
+                        "repo": str(target), "before": before, "after": accepted}
+            self.assertEqual(result.stdout, json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n")
+            self.assertEqual(git(target, "rev-parse", "HEAD"), before)
+            self.assertEqual(fetch_head.read_text(), "sentinel\n")
+        result = self.cli("apply", run, "--repo", target)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)["applied"])
+        self.assertEqual(git(target, "rev-parse", "HEAD"), accepted)
+        fetch_head.write_text("sentinel\n")
+        for options in ((), ("--dry-run",)):
+            result = self.cli("apply", run, *options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(json.loads(result.stdout)["already_applied"])
+            self.assertEqual(fetch_head.read_text(), "sentinel\n")
+
+    def test_apply_refuses_without_target_writes(self):
+        for condition in ("dirty", "non-passed", "non-fast-forward"):
+            with self.subTest(condition=condition), tempfile.TemporaryDirectory(dir=self.repo) as temp:
+                old = self.repo
+                self.repo = Path(temp)
+                try:
+                    target, run, integration, fetch_head = self.apply_fixture(
+                        "failed" if condition == "non-passed" else "passed")
+                    if condition == "dirty":
+                        (target / "file.txt").write_text("dirty\n")
+                    elif condition == "non-fast-forward":
+                        (target / "file.txt").write_text("diverged\n")
+                        git(target, "commit", "-qam", "diverged")
+                    before = git(target, "rev-parse", "HEAD")
+                    for options in ((), ("--repo", target), ("--dry-run",)):
+                        result = self.cli("apply", run, *options)
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertEqual(result.stdout, "")
+                        self.assertTrue(result.stderr)
+                        self.assertEqual(git(target, "rev-parse", "HEAD"), before)
+                        self.assertEqual(fetch_head.read_text(), "sentinel\n")
+                finally:
+                    self.repo = old
+
     def test_diff_stat_and_patch(self):
         run = self.repo / "diff-run"
         repo = run / "integration"

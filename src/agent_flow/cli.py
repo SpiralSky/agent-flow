@@ -185,6 +185,55 @@ def _diff(args):
     return 0
 
 
+def _apply(args):
+    directory = args.run_dir.expanduser().resolve()
+    if StateStore(directory / "state.json").inspect().status != "passed":
+        raise ValueError("run status must be passed")
+    integration = directory / "integration"
+    repo = args.repo
+    if repo is None:
+        settings = json.loads((directory / "run_config.json").read_text(encoding="utf-8"))
+        repo = Path(settings["repo"])
+    repo = repo.expanduser().resolve(strict=True)
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+
+    def git(path, *arguments, check=True):
+        result = subprocess.run(["git", "-C", str(path), *arguments], env=env,
+                                capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if check and result.returncode:
+            raise ValueError(f"git {' '.join(arguments)} in {path}: "
+                             f"{result.stderr.strip() or 'git command failed'}")
+        return result
+
+    if not integration.is_dir():
+        raise ValueError(f"integration checkout does not exist: {integration}")
+    root = git(integration, "rev-parse", "--show-toplevel").stdout.strip()
+    if Path(root).resolve() != integration.resolve():
+        raise ValueError(f"integration is not a Git checkout root: {integration}")
+    accepted = git(integration, "rev-parse", "--verify",
+                   "refs/heads/agent-flow-accepted^{commit}").stdout.strip()
+    if not repo.is_dir() or git(repo, "rev-parse", "--is-inside-work-tree").stdout.strip() != "true":
+        raise ValueError(f"target is not a Git working tree: {repo}")
+    if git(repo, "-c", "core.fsmonitor=false", "status", "--porcelain").stdout:
+        raise ValueError(f"target working tree is dirty: {repo}")
+    before = git(repo, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
+    if before != accepted and git(integration, "merge-base", "--is-ancestor", before, accepted,
+                                  check=False).returncode != 0:
+        raise ValueError("target HEAD is not an ancestor of the accepted commit")
+    already = before == accepted
+    if not args.dry_run and not already:
+        git(repo, "fetch", "--no-tags", str(integration), "refs/heads/agent-flow-accepted")
+        fetched = git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}").stdout.strip()
+        if fetched != accepted:
+            raise ValueError("fetched commit differs from validated accepted commit")
+        git(repo, "merge", "--ff-only", "FETCH_HEAD")
+    result = {"applied": not args.dry_run, "dry_run": args.dry_run,
+              "already_applied": already, "repo": str(repo), "before": before,
+              "after": accepted}
+    print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="agent-flow", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -201,6 +250,10 @@ def main(argv: list[str] | None = None) -> int:
     diff = commands.add_parser("diff", help="show accepted changes")
     diff.add_argument("run_dir", type=Path)
     diff.add_argument("--patch", action="store_true")
+    apply = commands.add_parser("apply", help="apply accepted changes")
+    apply.add_argument("run_dir", type=Path)
+    apply.add_argument("--repo", type=Path)
+    apply.add_argument("--dry-run", action="store_true")
     status = commands.add_parser("status", help="show a run's current status")
     status.add_argument("run_dir", type=Path)
     status.add_argument("--records-db", type=Path)
@@ -278,6 +331,8 @@ def main(argv: list[str] | None = None) -> int:
             case "report":
                 print(json.dumps(summarize_run(args.run_dir, records_db=args.records_db), sort_keys=True, separators=(",", ":")))
                 return 0
+            case "apply":
+                return _apply(args)
             case "diff":
                 return _diff(args)
             case "status":
@@ -305,6 +360,6 @@ def main(argv: list[str] | None = None) -> int:
                 }}
         print(json.dumps(result, sort_keys=True))
         return 0
-    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as exc:
         print(f"agent-flow: {exc}", file=sys.stderr)
         return 2
