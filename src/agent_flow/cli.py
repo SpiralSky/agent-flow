@@ -310,6 +310,7 @@ def main(argv: list[str] | None = None) -> int:
     backlog.add_argument("--repo", type=Path)
     backlog.add_argument("--work-dir", type=Path)
     backlog.add_argument("--auto-apply", action="store_true")
+    backlog.add_argument("--resume", action="store_true")
     backlog.add_argument("--continue-on-failure", action="store_true")
     backlog.add_argument("--records-db", type=Path)
     backlog.add_argument("--auth-source", type=Path)
@@ -361,7 +362,7 @@ def main(argv: list[str] | None = None) -> int:
             case "backlog":
                 result = run_backlog(args.repo if args.repo is not None else Path.cwd(),
                                      args.work_dir if args.work_dir is not None else args.spec.with_name(args.spec.name + ".runs"),
-                                     load_backlog(args.spec), auto_apply=args.auto_apply,
+                                     load_backlog(args.spec), auto_apply=args.auto_apply, resume=args.resume,
                                      stop_on_failure=not args.continue_on_failure,
                                      records_db=args.records_db, auth_source=args.auth_source,
                                      codex_bin=args.codex_bin, notify_queue=args.notify_queue,

@@ -142,7 +142,7 @@ class CLITests(unittest.TestCase):
                                                     auth_source=None, codex_bin=None)
                     else:
                         run.assert_called_once_with(Path.cwd(), spec.with_name("spec.json.runs"),
-                            ("item",), auto_apply=False, stop_on_failure=True, records_db=None,
+                            ("item",), auto_apply=False, resume=False, stop_on_failure=True, records_db=None,
                             auth_source=None, codex_bin=None, notify_queue=None, notify_cmd=None)
             with patch(f"agent_flow.cli.load_{command}", side_effect=ValueError("bad spec")):
                 self.assertEqual(self.cli(command, spec).returncode, 2)
@@ -154,11 +154,16 @@ class CLITests(unittest.TestCase):
                 "auth_source": Path("auth"), "codex_bin": "binary"})
         with patch("agent_flow.cli.load_backlog", return_value=()), \
                 patch("agent_flow.cli.run_backlog", return_value={"status": "passed"}) as run:
-            self.assertEqual(self.cli("backlog", spec, "--auto-apply", "--continue-on-failure",
+            self.assertEqual(self.cli("backlog", spec, "--auto-apply", "--resume", "--continue-on-failure",
                                       "--notify-queue", "queue.json", "--notify-cmd", "adapter --send", *common).returncode, 0)
-            self.assertEqual(run.call_args.kwargs, {"auto_apply": True, "stop_on_failure": False,
+            self.assertEqual(run.call_args.kwargs, {"auto_apply": True, "resume": True, "stop_on_failure": False,
                 "records_db": Path("db"), "auth_source": Path("auth"), "codex_bin": "binary",
                 "notify_queue": Path("queue.json"), "notify_cmd": "adapter --send"})
+        with patch("agent_flow.cli.load_backlog", return_value=()), \
+                patch("agent_flow.cli.run_backlog", return_value={"status": "passed"}) as run:
+            self.assertEqual(self.cli("backlog", spec, "--resume").returncode, 0)
+            self.assertTrue(run.call_args.kwargs["resume"])
+            self.assertFalse(run.call_args.kwargs["auto_apply"])
 
     def test_notify_command_forwarding(self):
         run_dir = self.repo / "notify-run"
