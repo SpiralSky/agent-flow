@@ -68,7 +68,7 @@ incomplete progress can have limited detail. A run without durable state reports
 its counts are not included in the digest. An explicit missing or invalid database
 is an error. A missing directory prints an error to stderr and exits with code 2.
 
-`diff RUN_DIR` shows a Git diff stat from the pinned base to the accepted integration commit; add `--patch` to show the patch. The command is read-only.
+`diff RUN_DIR` shows a Git diff stat from the pinned base to the accepted integration commit; add `--patch` to show the patch. The command is read-only. Both `diff` and `apply` automatically recognize the alternate Git directory layout described below.
 
 `agent-flow apply <run-dir> [--repo <target>] [--dry-run]` applies a passed run's
 accepted commit to a clean target Git working tree by fast-forward. `run_dir` is
@@ -183,7 +183,12 @@ directory exits 2 without creating the queue.
 
 ## Run with Codex
 
-Use a clean Git checkout and a private run directory. The verification command
+Use a clean Git checkout and a private run directory. agent-flow automatically
+supports repositories with their Git directory at `<repo>/.local/git` when
+`<repo>/.git` is absent or an empty directory, as in `./gitw`-wrapped repos
+such as monifactory-additions. A populated `.git` directory or a `.git` pointer
+file takes precedence. The usual clean-tree and fast-forward requirements apply
+to this layout as well. The verification command
 runs in an isolated checkout of the integration candidate. For example, in a
 Java project with a Gradle wrapper:
 
