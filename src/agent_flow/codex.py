@@ -78,10 +78,10 @@ class CodexProcesses(LocalProcesses):
         super().launch(attempt, lock_fd)
 
 
-def _planner_prompt(goal: Goal, decision: Decision) -> str:
+def _planner_prompt(goal: Goal, decision: Decision, *, repo_files: tuple[tuple[str, int], ...] = ()) -> str:
     inputs = {"goal": goal.to_dict(), "policy": decision.policy.to_dict(),
               "cohorts": decision.cohorts, "inference_ids": decision.inference_ids}
-    return (
+    prompt = (
         "Plan the supplied goal for agent-flow. Preserve the goal object exactly. "
         "Return only a single JSON PlanManifest object, without Markdown.\n"
         "Inspect workspace files when present to understand the repository structure, "
@@ -100,10 +100,16 @@ def _planner_prompt(goal: Goal, decision: Decision) -> str:
         "Run targeted tests for edited modules. Put an edited source file and its existing "
         "paired test in the same unit's write_files. Use the supplied policy to choose "
         "unit profiles and align the work with the acceptance criteria. "
+        "Use repository files to identify existing code and tests before assigning work. "
+        "Assign each file to at most one unit to avoid overlapping writes. "
+        "Choose focused units with explicit dependencies when work must be ordered. "
         "Any documentation or test unit that verifies a newly added CLI command or "
-        "symbol must list the implementing unit's ID in depends_on.\n\n"
-        + json.dumps(inputs, ensure_ascii=False)
+        "symbol must list the implementing unit's ID in depends_on."
     )
+    if repo_files:
+        prompt += "\nRepository files:\n" + "\n".join(
+            f"{path} ({lines} lines)" for path, lines in repo_files)
+    return prompt + "\n\n" + json.dumps(inputs, ensure_ascii=False)
 
 
 def _planner_output(argv, checkout, environment, prompt):
@@ -148,7 +154,15 @@ def codex_planner(config: CodexConfig, *, repo: str | Path | None = None,
                 home, launcher_path=os.defpath if config.launcher_path is None else config.launcher_path)
             argv = _argv(config, checkout, sandbox="read-only", model=model, effort=effort,
                          extra_args=("--skip-git-repo-check",))
-            prompt = _planner_prompt(goal, decision)
+            if repo is None:
+                prompt = _planner_prompt(goal, decision)
+            else:
+                paths = sorted((path for path in checkout.rglob("*")
+                                if not path.is_symlink() and path.is_file()),
+                               key=lambda path: path.relative_to(checkout).as_posix())[:200]
+                repo_files = tuple((path.relative_to(checkout).as_posix(),
+                                    len(path.read_bytes().splitlines())) for path in paths)
+                prompt = _planner_prompt(goal, decision, repo_files=repo_files)
             totals = dict.fromkeys(("input_tokens", "cached_input_tokens", "output_tokens",
                                     "reasoning_output_tokens"), 0)
             for attempt in range(2):
