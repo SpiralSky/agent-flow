@@ -17,7 +17,7 @@ from .codex import CodexConfig, CodexProcesses, codex_planner
 from .harness import MEMORY_KIB, check_contracts, detect_write_conflicts, mem_available_kib
 from .manager import run_goal
 from .records import Records, stable_id
-from .report import summarize_records, summarize_run
+from .report import run_status, summarize_records, summarize_run
 from .runner import Verification
 from .schema import Goal, PlanManifest, ValidationError, _identifier
 from .state import StateStore
@@ -101,6 +101,9 @@ def main(argv: list[str] | None = None) -> int:
     report = commands.add_parser("report", help="summarize a run")
     report.add_argument("run_dir", type=Path)
     report.add_argument("--records-db", type=Path)
+    status = commands.add_parser("status", help="show a run's current status")
+    status.add_argument("run_dir", type=Path)
+    status.add_argument("--records-db", type=Path)
     records = commands.add_parser("records", help="summarize a records database")
     records.add_argument("db_path", type=Path)
     approvals = commands.add_parser("approvals", help="list approval requests")
@@ -155,6 +158,9 @@ def main(argv: list[str] | None = None) -> int:
                 result = StateStore(args.state_path).inspect().to_dict()
             case "report":
                 print(json.dumps(summarize_run(args.run_dir, records_db=args.records_db), sort_keys=True, separators=(",", ":")))
+                return 0
+            case "status":
+                print(json.dumps(run_status(args.run_dir, records_db=args.records_db), sort_keys=True, separators=(",", ":")))
                 return 0
             case "records":
                 print(json.dumps(summarize_records(args.db_path), sort_keys=True, separators=(",", ":")))
