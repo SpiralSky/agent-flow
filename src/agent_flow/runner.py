@@ -553,6 +553,28 @@ class Runner:
                              for failure in check_contracts(checkout, unit.contracts))
             if failures:
                 return Verification(False, "\n".join(f"{f.path}: {f.reason}" for f in failures))
+            if not behavioral and partial is None and self.manifest.mode == "merge_all":
+                evidence = []
+                for unit in units:
+                    if unit.verify_cmd is None:
+                        continue
+                    self.git.exclude(checkout, commit)
+                    try:
+                        result = subprocess.run(unit.verify_cmd, cwd=checkout, shell=True,
+                                                capture_output=True, text=True, errors="replace",
+                                                timeout=self.limits.tool_seconds,
+                                                env={**os.environ, **(self.extra_env or {})})
+                        output = f"{unit.unit_id}: {unit.verify_cmd} (exit {result.returncode})\n{result.stdout}{result.stderr}"
+                    except subprocess.TimeoutExpired as exc:
+                        def decoded(value):
+                            return value.decode("utf-8", "replace") if isinstance(value, bytes) else (value or "")
+                        return Verification(False, f"{unit.unit_id}: verification timed out after {exc.timeout} seconds\n"
+                                            + decoded(exc.stdout) + decoded(exc.stderr))
+                    evidence.append(output)
+                    if result.returncode:
+                        return Verification(False, "\n".join(evidence))
+                if evidence:
+                    return Verification(True, "\n".join(evidence))
             if behavioral or partial is not None:
                 self.git.exclude(checkout, commit)
                 try:
@@ -868,7 +890,7 @@ class Runner:
 
     def _accept(self, all_events, ready):
         final = next((event for event in reversed(all_events) if event.event == "final_intent"), None)
-        if final is None:
+        if final is None or final.data["commit"] != self._current():
             self._record("final_intent", commit=self._current())
             return True
         result = self._check(final.data["commit"], ready, behavioral=True)
@@ -876,10 +898,85 @@ class Runner:
         if self.manifest.mode == "merge_all":
             success = success and all(status == "passed" for status in self.state.unit_statuses.values())
         blocked = any(status == "blocked_contract_mismatch" for status in self.state.unit_statuses.values())
+        attempted = any(event.event == "integration_fix_intent" for event in all_events)
+        if (not success and not result.passed and self.manifest.mode == "merge_all"
+                and all(status == "passed" for status in self.state.unit_statuses.values())
+                and not attempted):
+            self._record("final_acceptance_failed", passed=False, evidence=result.evidence,
+                         commit=final.data["commit"])
+            return True
         self._record("final_acceptance", run_status="passed" if success else (
             "blocked" if blocked else "failed"), passed=success, evidence=result.evidence,
             commit=final.data["commit"])
         return True
+
+    def _integration_fix(self, events, lock_fd):
+        failure = next((e for e in reversed(events) if e.event == "final_acceptance_failed"), None)
+        if failure is None:
+            return None
+        intent = next((e for e in events if e.event == "integration_fix_intent"), None)
+        if intent is None:
+            paths = self.git.changes(self.integration, self.base, failure.data["commit"])
+            if not paths:
+                self._record("final_acceptance", run_status="failed", passed=False,
+                             evidence=failure.data["evidence"], commit=failure.data["commit"])
+                return "progress"
+            unit = self._profile(TaskUnit("integration-fix", "Fix the failed integration acceptance.",
+                                          tuple(paths)))
+            eta = eta_prior_seconds(unit)
+            if eta is None:
+                eta = max(self.etas.values())
+            self._record("integration_fix_intent", attempt_id=stable_id("attempt", (self.run_id, "integration-fix")),
+                         base=failure.data["commit"], paths=json.dumps(paths),
+                         guidance="Fix final acceptance failure:\n" + (failure.data["evidence"] or ""),
+                         deadline_seconds=self.policy.deadline_seconds(eta))
+            return "progress"
+        data = intent.data
+        finished = next((e for e in events if e.event == "integration_fix_finished"), None)
+        if finished is not None:
+            if not finished.data.get("commit"):
+                self._record("final_acceptance", run_status="failed", passed=False,
+                             evidence=failure.data["evidence"], commit=failure.data["commit"],
+                             repair_reason=finished.data.get("reason"))
+                return "progress"
+            return None
+        unit = self._profile(TaskUnit("integration-fix", "Fix the failed integration acceptance.",
+                                      tuple(json.loads(data["paths"]))))
+        directory = self.directory / data["attempt_id"]
+        observed = self.processes.observe(directory)
+        if observed.started is None:
+            try:
+                admission = check_admission(unit.resource_class, meminfo=self.meminfo,
+                                            heavy_kib=self.limits.heavy_kib)
+                if not admission.admitted:
+                    raise ValidationError("insufficient host memory")
+                self.processes.launch(self._attempt(unit, data), lock_fd)
+            except (OSError, RuntimeError, ValueError) as exc:
+                if self.processes.observe(directory).started is None:
+                    self._record("integration_fix_finished", reason=str(exc))
+                    return "progress"
+            return "progress"
+        boundary = next((e for _, e in observed.events if e.get("event") in
+                         {"boundary", "blocked_contract_mismatch"}), None)
+        timeout = observed.evidence if observed.exit_code == 124 else self._worker_limits(observed, data["deadline_seconds"])
+        if boundary or timeout:
+            self.processes.stop(directory)
+            self._record("integration_fix_finished", reason=str(boundary or timeout))
+            return "progress"
+        if observed.alive:
+            return "waiting"
+        if observed.exit_code != 0:
+            self._record("integration_fix_finished", reason=observed.evidence or "integration fix worker failed")
+            return "progress"
+        try:
+            candidate = self.git.snapshot(directory / "checkout", data["base"], unit.write_files)
+            if candidate == data["base"]:
+                raise ValidationError("integration fix produced no changes")
+            self.git.import_commit(self.integration, directory / "checkout", candidate)
+            self._record("integration_fix_merge_intent", before=data["base"], after=candidate)
+        except (GitError, OSError, ValueError) as exc:
+            self._record("integration_fix_finished", reason=str(exc))
+        return "progress"
 
     def _integrate_next(self, all_events):
         if self.manifest.mode == "pick_best":
@@ -972,6 +1069,18 @@ class Runner:
     def _step(self, lock_fd, all_events):
         if self.state.status in {"passed", "failed", "blocked"}:
             return "done"
+        if all_events and all_events[-1].event == "integration_fix_merge_intent":
+            data = all_events[-1].data
+            current = self._current()
+            if current == data["before"]:
+                self.git.update(self.integration, current, data["after"])
+            elif current != data["after"]:
+                raise ValidationError("integration ref diverged from repair intent")
+            self._record("integration_fix_finished", commit=data["after"])
+            return "progress"
+        repair = self._integration_fix(all_events, lock_fd)
+        if repair is not None:
+            return repair
         if all_events and all_events[-1].event == "merge_intent":
             self._settle_merge(all_events[-1])
             return "progress"
@@ -1077,7 +1186,7 @@ class Runner:
                                    if event.event == "winner_integrated"), None)
                     expected = next((event.data["commit"] for event in reversed(events)
                                      if event.event in {"integrated", "partial_integrated",
-                                                        "winner_integrated"}), self.base)
+                                                        "winner_integrated", "integration_fix_finished"} and event.data.get("commit")), self.base)
                     destination = self._current()
                     if destination != expected:
                         raise ValidationError("integration ref disagrees with the run journal")

@@ -10,7 +10,7 @@ from io import StringIO
 
 from agent_flow.cli import main
 from agent_flow.runner import GitError, Limits, LocalGit, LocalProcesses, Observation, Runner, Verification
-from agent_flow.schema import ContractSpec, DecisionPolicy, Goal, PlanManifest, RunState, TaskUnit, ValidationError
+from agent_flow.schema import ContractSpec, DecisionPolicy, FileSlice, Goal, PlanManifest, RunState, TaskUnit, ValidationError
 from agent_flow.state import StateStore
 from test_smoke_cross_repo import RULES, SimulatedCrash, create_repo, git, worker
 
@@ -431,6 +431,87 @@ time.sleep(10)
         runner = self.runner(units, processes)
         self.assertEqual(runner.run().state.status, "failed")
         self.assertEqual([e.event for e in runner.store.events()][:2], ["missing_eta", "admission_blocked"])
+
+    def test_unit_verify_commands_and_legacy_omission(self):
+        for name, command, expected in (("pass", "echo command-out; echo command-err >&2", "passed"),
+                                        ("fail", "echo bad >&2; exit 2", "blocked"),
+                                        ("legacy", None, "passed")):
+            with self.subTest(name=name):
+                def execute(attempt, now):
+                    (attempt.checkout / "file.py").write_text("VALUE = 1\n")
+                    return Observation(now, now, 0)
+                runner = self.runner((TaskUnit("a", "work", ("file.py",), verify_cmd=command),),
+                                     FakeProcesses(execute), limits=Limits(autofixes=0), path=name)
+                self.assertEqual(runner.run().state.status, expected)
+                events = tuple(runner.store.events())
+                evidence = " ".join(str(e.data) for e in events)
+                if name == "pass":
+                    self.assertIn("command-out", evidence)
+                    self.assertIn("command-err", evidence)
+                elif name == "fail":
+                    self.assertIn("bad", evidence)
+                else:
+                    self.assertIn("Python contracts passed", evidence)
+
+    def test_integration_repair_and_resume(self):
+        for repair_succeeds in (True, False):
+            with self.subTest(repair_succeeds=repair_succeeds):
+                def execute(attempt, now):
+                    if attempt.unit.unit_id == "integration-fix":
+                        self.assertIn("acceptance failed", attempt.prompt)
+                        self.assertEqual(attempt.unit.write_files, ("file.py",))
+                        (attempt.checkout / "file.py").write_text("VALUE = 2\n" if repair_succeeds else "VALUE = 3\n")
+                    else:
+                        (attempt.checkout / "file.py").write_text("VALUE = 1\n")
+                    return Observation(now, now, 0)
+                processes = FakeProcesses(execute)
+                verify = lambda checkout, _: Verification(
+                    (checkout / "file.py").read_text() == "VALUE = 2\n", "acceptance failed")
+                runner = self.runner((TaskUnit("a", "work", ("file.py",)),), processes,
+                                     path="repair" + str(repair_succeeds), verify=verify)
+                result = runner.run()
+                self.assertEqual(result.state.status, "passed" if repair_succeeds else "failed")
+                self.assertEqual(result.state.unit_statuses["a"], "passed")
+                events = tuple(runner.store.events())
+                self.assertEqual(sum(e.event == "integration_fix_intent" for e in events), 1)
+                self.assertTrue(any(e.event == "final_acceptance_failed" and
+                                    e.data["evidence"] == "acceptance failed" for e in events))
+                self.assertEqual(runner.run().state.status, result.state.status)
+                self.assertEqual(len(processes.attempts), 2)
+
+    def test_stale_read_slice_on_dependent_launch(self):
+        def execute(attempt, now):
+            if attempt.unit.unit_id == "a":
+                (attempt.checkout / "file.py").write_text("short\n")
+            else:
+                self.assertIn("range unavailable; current full file", attempt.prompt)
+                self.assertIn("short", attempt.prompt)
+            return Observation(now, now, 0)
+        units = (TaskUnit("a", "change", ("file.py",)),
+                 TaskUnit("b", "read", (), read_files=(FileSlice("file.py", 10, 20),),
+                          depends_on=("a",)))
+        self.assertEqual(self.runner(units, FakeProcesses(execute)).run().state.status, "passed")
+
+    def test_resume_interrupted_repair_uses_same_attempt(self):
+        class CrashRepair(FakeProcesses):
+            def launch(self, attempt, lock_fd):
+                if attempt.unit.unit_id == "integration-fix":
+                    raise SimulatedCrash
+                super().launch(attempt, lock_fd)
+        def execute(attempt, now):
+            (attempt.checkout / "file.py").write_text("VALUE = 2\n" if
+                attempt.unit.unit_id == "integration-fix" else "VALUE = 1\n")
+            return Observation(now, now, 0)
+        units = (TaskUnit("a", "work", ("file.py",)),)
+        verify = lambda checkout, _: Verification((checkout / "file.py").read_text() == "VALUE = 2\n", "bad")
+        runner = self.runner(units, CrashRepair(execute), verify=verify)
+        with self.assertRaises(SimulatedCrash):
+            runner.run()
+        processes = FakeProcesses(execute)
+        resumed = self.runner(units, processes, verify=verify)
+        self.assertEqual(resumed.run().state.status, "passed")
+        self.assertEqual(sum(e.event == "integration_fix_intent" for e in resumed.store.events()), 1)
+        self.assertEqual(len(processes.attempts), 1)
 
     def test_final_verification_failure_is_durable(self):
         processes = FakeProcesses(lambda _, now: Observation(now, now, 0))
