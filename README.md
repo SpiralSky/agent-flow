@@ -54,6 +54,20 @@ agent-flow records /path/to/records.sqlite
 Its JSON contains `record_counts` by kind and distinct journal `run_ids` in
 most-recent insertion order. `report` and `records` open databases read-only.
 
+Summarize run history from a Records database without changing it:
+
+```bash
+agent-flow history /path/to/records.sqlite
+```
+
+On success, `history` prints one compact JSON document. Its `runs` are ordered
+by the most recent journal insertion for each run and include the latest durable
+status, unit count, and count of distinct launched attempt IDs. The document also
+contains `total_runs`, `counts_by_status`, and `top_failure_reasons`, which counts
+worker failure events by nonempty reason, ordered by descending count and then
+reason alphabetically. A missing database is not created; operational errors go
+to stderr.
+
 `approvals`
 prints the JSON list of requests persisted in `<run-dir>/approvals.sqlite`;
 use a request's `request_id` with `approve` to respond. Specify exactly one of
