@@ -17,6 +17,7 @@ python3 -m agent_flow validate-manifest plan.json
 python3 -m agent_flow check-contracts . plan.json
 python3 -m agent_flow inspect-state .agent-flow/run/state.json
 python3 -m agent_flow report .agent-flow/run
+python3 -m agent_flow digest .agent-flow/run
 python3 -m agent_flow status .agent-flow/run
 python3 -m agent_flow approvals .agent-flow/run
 python3 -m agent_flow notify .agent-flow/run --queue-file approvals.md
@@ -28,7 +29,8 @@ python3 -m unittest discover -s tests -v
 python3 tests/run_tests.py  # Fast parallel test runner
 ```
 
-Commands emit JSON on stdout, except `diff`, which prints Git output. Exit code 0 indicates a successful command,
+Commands emit JSON on stdout, except `diff`, which prints Git output, and
+`digest`, which prints plain text. Exit code 0 indicates a successful command,
 1 indicates a non-passing run or contract failure, and 2 indicates invalid
 input or an operational error. Write overlaps are reported by
 `validate-manifest` for scheduling.
@@ -45,6 +47,26 @@ state and usage still come from the selected run directory. When timing is
 available, `timing.estimated_seconds` sums the initial launch estimate for
 each unit, while `timing.elapsed_seconds` sums the first recorded duration for
 each unit attempt, including retries. Both are rounded to two decimal places.
+
+`agent-flow digest <dir> [--records-db PATH]` prints a read-only plain-text
+overview of a single run directory or a backlog work directory:
+
+```bash
+agent-flow digest .agent-flow/run
+agent-flow digest backlog.json.runs --records-db /path/to/records.sqlite
+```
+
+If `<dir>/backlog_state.json` exists, digest uses it as a backlog snapshot;
+otherwise it treats the directory as a single run. It reports status and unit
+counts for a run, or status and total, passed, skipped, and failed goal counts
+for a backlog. It also reports pending approvals and any available reasons from
+the journal or backlog results. When timing evidence exists, it shows estimated
+and actual seconds; a missing side is shown as `unavailable`. Backlog timing,
+approvals, and journal reasons are collected from the listed child runs, so
+incomplete progress can have limited detail. A run without durable state reports
+`planning`. The optional records database is opened read-only and validated;
+its counts are not included in the digest. An explicit missing or invalid database
+is an error. A missing directory prints an error to stderr and exits with code 2.
 
 `diff RUN_DIR` shows a Git diff stat from the pinned base to the accepted integration commit; add `--patch` to show the patch. The command is read-only.
 
