@@ -141,6 +141,50 @@ def summarize_records(db_path):
     return {"record_counts": counts, "run_ids": run_ids}
 
 
+
+def summarize_history(records_db):
+    """Summarize persisted journal runs in insertion recency order."""
+    database = Path(records_db).expanduser()
+    runs = {}
+    reasons = Counter()
+    try:
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            for (payload,) in db.execute(
+                    "SELECT payload FROM history WHERE kind = 'journal' ORDER BY rowid DESC"):
+                item = json.loads(payload)
+                run_id = item["run_id"]
+                sequence = item["sequence"]
+                if not isinstance(run_id, str) or type(sequence) is not int:
+                    raise ValueError("invalid journal run_id or sequence")
+                run = runs.setdefault(run_id, {"sequence": -1, "attempts": set()})
+                state = item.get("state_after")
+                if state is not None and sequence > run["sequence"]:
+                    status = state["status"]
+                    units = state["unit_statuses"]
+                    if not isinstance(status, str) or not isinstance(units, dict):
+                        raise ValueError("invalid journal state")
+                    run.update(sequence=sequence, status=status, unit_count=len(units))
+                data = item.get("data", {})
+                if item["event"] == "launch_intent":
+                    attempt = data["attempt_id"]
+                    if not isinstance(attempt, str):
+                        raise ValueError("journal attempt_id must be a string")
+                    run["attempts"].add(attempt)
+                if item["event"] == "worker_failure":
+                    reason = data.get("reason")
+                    if isinstance(reason, str) and reason:
+                        reasons[reason] += 1
+        summaries = [{"run_id": run_id, "status": run["status"],
+                      "unit_count": run["unit_count"], "attempt_count": len(run["attempts"])}
+                     for run_id, run in runs.items()]
+        counts = dict(Counter(run["status"] for run in summaries))
+        return {"total_runs": len(summaries), "runs": summaries, "counts_by_status": counts,
+                "top_failure_reasons": [{"reason": reason, "count": count}
+                                        for reason, count in sorted(reasons.items(),
+                                                                    key=lambda pair: (-pair[1], pair[0]))]}
+    except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+        raise ValidationError(f"{database}: {exc}") from exc
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_dir", type=Path)
