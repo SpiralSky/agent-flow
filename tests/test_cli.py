@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -220,6 +221,63 @@ class CLITests(unittest.TestCase):
         repo, run_dir, args = self.run_command("Main.java", original, updated, frozen=True)
         result = self.invoke_run(args, "grep -qx 'class Main { int value = 42; }' Main.java")
         self.check_run(result, repo, run_dir, "Main.java", updated, passed=True)
+
+    def test_shared_records_across_runs_and_reports(self):
+        original, updated = "def value(): return 0\n", "def value(): return 42\n"
+        _, first_dir, args = self.run_command("value.py", original, updated)
+        shared = self.repo / "shared.sqlite"
+        summaries = []
+        for run_id, directory in (("first-run", first_dir), ("second-run", self.repo / "run-2")):
+            run_args = list(args)
+            run_args[run_args.index("--run-dir") + 1] = str(directory)
+            run_args.extend(["--run-id", run_id, "--records-db", str(shared)])
+            result = self.invoke_run(run_args, "true")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            summaries.append(json.loads(result.stdout))
+            self.assertFalse((directory / "records.sqlite").exists())
+
+        with sqlite3.connect(shared) as db:
+            rows = db.execute("SELECT kind, payload FROM history ORDER BY rowid").fetchall()
+        counts = {}
+        journal_ids = []
+        for kind, payload in rows:
+            counts[kind] = counts.get(kind, 0) + 1
+            if kind == "journal":
+                journal_ids.append(json.loads(payload)["run_id"])
+        self.assertGreater(journal_ids.count("first-run"), 1)
+        self.assertGreater(journal_ids.count("second-run"), 1)
+        self.assertEqual(set(journal_ids), {"first-run", "second-run"})
+        with sqlite3.connect(shared) as db:
+            for summary in summaries:
+                self.assertIsNotNone(db.execute("SELECT 1 FROM history WHERE id = ? AND kind = ?",
+                                                (summary["decision_id"], "decision")).fetchone())
+        records = self.cli("records", shared)
+        self.assertEqual(records.returncode, 0, records.stderr)
+        expected = {"record_counts": counts, "run_ids": ["second-run", "first-run"]}
+        self.assertEqual(records.stdout, json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n")
+        for index, directory in enumerate((first_dir, self.repo / "run-2"), 1):
+            attempt = directory / "attempt-extra"
+            attempt.mkdir()
+            (attempt / "usage.json").write_text(json.dumps({"input_tokens": index * 17}))
+            report = self.cli("report", directory, "--records-db", shared)
+            self.assertEqual(report.returncode, 0, report.stderr)
+            data = json.loads(report.stdout)
+            self.assertEqual(data["record_counts"], counts)
+            self.assertEqual(data["status"], summaries[index - 1]["status"])
+            self.assertEqual(data["unit_statuses"], summaries[index - 1]["unit_statuses"])
+            self.assertEqual(data["token_totals"]["input_tokens"], index * 17)
+            default = self.cli("report", directory)
+            self.assertEqual(default.returncode, 0, default.stderr)
+            self.assertEqual(json.loads(default.stdout)["record_counts"], {})
+
+    def test_records_missing_database_does_not_create_file(self):
+        missing = self.repo / "missing" / "records.sqlite"
+        result = self.cli("records", missing)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("agent-flow:", result.stderr)
+        self.assertFalse(missing.exists())
+        self.assertFalse(missing.parent.exists())
 
     def test_run_rejects_invalid_config(self):
         _, _, args = self.run_command("Main.java", "class Main {}\n", "", frozen=True)
