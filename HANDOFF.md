@@ -83,6 +83,18 @@ acceptance. In `pick_best`, the largest passing verifier score wins, with
 lexical unit ID as the tie-breaker. Candidate and outcome evidence stays in
 the journal and Records.
 
+In `merge_all`, a unit may specify a nonnegative `integration_wave`; lower
+waves integrate first among eligible units. Dependencies and declared write
+overlaps take precedence over wave priority. Equal priorities use the existing
+deterministic topological order, which breaks available-unit ties by unit ID.
+Unspecified waves sort after specified waves when the policy is disabled.
+`DecisionPolicy.integration_wave` defaults to `false`; when enabled, a unit
+without an explicit wave uses its dependency depth (roots have depth zero).
+When the policy is disabled and no units specify waves, the legacy integration
+order is preserved. Version 1 manifests and saved runs that omit the field
+remain compatible. Wave priority affects integration order, not the goal object
+or `pick_best` selection.
+
 ## Delivered
 
 - `impact.py` traces local Python import closure and associated tests, with
@@ -205,8 +217,6 @@ and cross-repository scheduling and recovery. See `tests/` for their scope.
 - Goal interpretation and behavioral acceptance remain caller responsibilities.
   The approval inbox is local. Interactive chat intake and notification
   delivery require an application adapter.
-- The optional integration-wave policy field is recorded for planners.
-  The runner currently integrates in dependency and overlap order.
 - Authorization receipts and isolated Git and worker environments support
   cooperating local workers. OS-level filesystem, network, and credential
   restrictions depend on launcher permissions. The watchdog stops reported
