@@ -325,13 +325,31 @@ defaults to `spec.with_name(spec.name + '.runs')`, beside the spec. Without
 `--work-dir`, run directories are `SPEC.runs/<run_id>` and the progress snapshot
 is `SPEC.runs/backlog_state.json`; for example, `backlog.json.runs/first` and
 `backlog.json.runs/backlog_state.json`. With `--work-dir PATH`, they are
-`PATH/<run_id>` and `PATH/backlog_state.json`, respectively. A previously passed
-run is skipped. By default execution stops
+`PATH/<run_id>` and `PATH/backlog_state.json`, respectively. Without `--resume`,
+a previously passed run is skipped. By default execution stops
 on failure; `--continue-on-failure` sets `stop_on_failure` to false. The
 `--auto-apply` flag applies each successful run to the repository before the
 next goal. Both flags are boolean switches (`store_true`). Optional
 `--records-db PATH`, `--auth-source PATH`, and `--codex-bin STRING` are passed
 to the runs.
+
+To resume a backlog using its progress snapshot:
+
+```bash
+agent-flow backlog backlog.json --work-dir /path/to/runs --resume --auto-apply
+```
+
+When present, `--resume` loads `work_dir/backlog_state.json` and matches prior
+results by `run_id`. It preserves a prior `passed` result; with `--auto-apply`,
+it preserves it only if `applied` is also true. Remaining pending, failed, and
+`not_run` goals are processed in the current spec's order. A passed but
+unapplied goal is also processed when auto-apply is enabled. If a saved run
+has passed and is eligible for application, resume can apply it without
+executing it again. If the snapshot is absent, there are no prior results to
+preserve and resume processes the current spec from the start. Progress updates
+replace the snapshot atomically. Resume retains the existing failure handling:
+execution stops on failure by default, or continues with
+`--continue-on-failure`.
 
 An overseer can read `work_dir/backlog_state.json` to monitor `run_backlog()`.
 For the standalone `python3 -m agent_flow.backlog` entry point, it is
