@@ -69,6 +69,46 @@ class CLITests(unittest.TestCase):
             code = main(list(map(str, args)))
         return subprocess.CompletedProcess(args, code, stdout.getvalue(), stderr.getvalue())
 
+    def test_digest_module_entry_point(self):
+        run = self.repo / "digest-run"
+        run.mkdir()
+        StateStore(run / "state.json").initialize(
+            RunState("run", "goal", {"one": "pending"}))
+        backlog = self.repo / "digest-backlog"
+        backlog.mkdir()
+        (backlog / "backlog_state.json").write_text(json.dumps({
+            "status": "running", "total": 2, "passed": 1, "skipped": 0,
+            "failed": 0, "results": [{"run_id": "unfinished"}],
+        }))
+        database = self.repo / "digest.sqlite"
+        Records(database)
+
+        def invoke(*args):
+            return subprocess.run(
+                [sys.executable, "-m", "agent_flow", "digest", *map(str, args)],
+                capture_output=True, text=True, cwd=self.repo, timeout=5,
+                env={**os.environ, "PYTHONPATH": str(Path.cwd() / "src")})
+
+        for directory, expected in (
+                (run, "Status: pending\nUnits: 1 total, 1 pending\nPending approvals: 0\n"),
+                (backlog, "Status: running\nGoals: 2 total, 1 passed, 0 skipped, 0 failed\nPending approvals: 0\n")):
+            with self.subTest(directory=directory):
+                result = invoke(directory, "--records-db", database)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(result.stdout, expected)
+
+        missing = self.repo / "missing"
+        result = invoke(missing)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(f"agent-flow: directory does not exist: {missing}", result.stderr)
+
+        with patch("agent_flow.cli.format_digest", return_value="digest") as formatter:
+            result = self.cli("digest", run, "--records-db", database)
+        formatter.assert_called_once_with(run, records_db=database)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "digest\n", ""))
+
     def apply_fixture(self, status="passed"):
         target = create_repo(self.repo, "apply-target", {"file.txt": "base\n"})
         run = self.repo / "apply-run"

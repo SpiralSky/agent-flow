@@ -22,7 +22,7 @@ from .harness import MEMORY_KIB, check_contracts, detect_write_conflicts, mem_av
 from .manager import run_goal
 from .notify import export_pending_approvals
 from .records import Records, stable_id
-from .report import calibrate_eta, run_status, summarize_history, summarize_records, summarize_run
+from .report import calibrate_eta, format_digest, run_status, summarize_history, summarize_records, summarize_run
 from .runner import Limits, Verification
 from .schema import Goal, PlanManifest, ValidationError, _identifier
 from .state import StateStore
@@ -261,6 +261,9 @@ def main(argv: list[str] | None = None) -> int:
     report = commands.add_parser("report", help="summarize a run")
     report.add_argument("run_dir", type=Path)
     report.add_argument("--records-db", type=Path)
+    digest = commands.add_parser("digest", help="print a plain-text run or backlog digest")
+    digest.add_argument("run_dir", type=Path)
+    digest.add_argument("--records-db", type=Path)
     diff = commands.add_parser("diff", help="show accepted changes")
     diff.add_argument("run_dir", type=Path)
     diff.add_argument("--patch", action="store_true")
@@ -379,6 +382,9 @@ def main(argv: list[str] | None = None) -> int:
                 result = StateStore(args.state_path).inspect().to_dict()
             case "report":
                 print(json.dumps(summarize_run(args.run_dir, records_db=args.records_db), sort_keys=True, separators=(",", ":")))
+                return 0
+            case "digest":
+                print(format_digest(args.run_dir, records_db=args.records_db))
                 return 0
             case "apply":
                 return _apply(args)
