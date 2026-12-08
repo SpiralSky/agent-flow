@@ -1,0 +1,238 @@
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from agent_flow.codex import CodexConfig, CodexProcesses, codex_planner
+from agent_flow.manager import run_goal
+from agent_flow.records import Decision
+from agent_flow.runner import Limits, Verification
+from agent_flow.schema import ContractSpec, DecisionPolicy, Goal, PlanManifest, TaskUnit, ValidationError
+from agent_flow.state import StateStore
+from test_smoke_cross_repo import RULES, create_repo, git
+
+
+USAGE = {"input_tokens": 108, "cached_input_tokens": 30, "output_tokens": 32,
+         "reasoning_output_tokens": 9}
+FAKE_CODEX = """
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+args = sys.argv[1:]
+assert args[:2] == ["exec", "--json"] and args[-1] == "-"
+assert Path(args[args.index("-C") + 1]) == Path.cwd()
+home = Path(os.environ["CODEX_HOME"])
+assert Path(os.environ["HOME"]) == home
+assert Path(os.environ["XDG_CONFIG_HOME"]).parent == home
+assert "HOST_TEST_SECRET" not in os.environ
+found = {path.name for path in home.iterdir()}
+assert found in ({"auth.json", "config.toml"}, {"config.toml"})
+prompt = sys.stdin.read()
+
+def emit(value):
+    print(json.dumps(value, ensure_ascii=False), flush=True)
+
+def message(text):
+    emit({"type": "item.completed", "item": {
+        "id": "message", "type": "agent_message", "text": text}})
+
+emit({"type": "thread.started", "thread_id": "fake"})
+if args[args.index("--sandbox") + 1] == "read-only":
+    assert args[args.index("-m") + 1] == "gpt-6.2-sol"
+    assert args[args.index("-c") + 1] == 'model_reasoning_effort="low"'
+    assert "--skip-git-repo-check" in args and "--worker-test" not in args
+    assert found == {"auth.json", "config.toml"}
+    assert not list(Path.cwd().iterdir())
+    inputs = json.loads(prompt.split("\\n\\n", 1)[1])
+    assert inputs["policy"]["worker_count"] == 4
+    goal = inputs["goal"]
+    if goal["objective"] == "invalid JSONL":
+        print("not an event", flush=True)
+    elif goal["objective"] == "invalid JSON":
+        message("{")
+    elif goal["objective"] == "invalid schema":
+        message(json.dumps({"goal": goal, "units": [], "active_rules": ["one", "two", "three"]}))
+    else:
+        message("Preparing the plan.")
+        message(json.dumps({
+            "goal": goal, "units": [{"unit_id": "planned", "objective": "Set value",
+                                     "write_files": ["file.py"], "eta_seconds": 5}],
+            "active_rules": ["Owned paths only", "Local execution only", "Verify contracts"],
+        }, ensure_ascii=False))
+else:
+    assert args[args.index("--sandbox") + 1] == "workspace-write"
+    assert "--worker-test" in args
+    assert not Path("AGENTS.md").exists() and not Path(".codex/config.toml").exists()
+    assert "Owned write files\\nfile.py" in prompt and "R8 Worker Contingency Playbook" in prompt
+    if "Request approval" in prompt:
+        message(json.dumps({"event": "boundary", "scope": "external", "reason": "need approval"}))
+        time.sleep(30)
+    if "Report contract mismatch" in prompt:
+        emit({"event": "blocked_contract_mismatch", "reason": "API mismatch"})
+        time.sleep(30)
+    if "Report a turn failure" in prompt:
+        assert args[args.index("-m") + 1] == "gpt-6.1-terra"
+        assert args[args.index("-c") + 1] == 'model_reasoning_effort="low"'
+        emit({"type": "turn.failed", "error": {"message": "fixture turn failure"}})
+        sys.exit(0)
+    assert args[args.index("-m") + 1] == "worker-model"
+    assert args[args.index("-c") + 1] == 'model_reasoning_effort="medium"'
+    item = {"id": "item_2", "type": "command_execution", "command": "local check"}
+    emit({"type": "item.started", "item": item})
+    if "Hang a tool" in prompt:
+        time.sleep(30)
+    emit({"type": "item.completed", "item": {**item, "exit_code": 0}})
+    Path("file.py").write_text("def value(): return 42\\n")
+    emit({"event": "plan_deviation", "reason": "local workaround"})
+print("fake diagnostic", file=sys.stderr, flush=True)
+emit({"type": "turn.completed", "usage": USAGE})
+"""
+
+
+class CodexTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        codex = bin_dir / "codex"
+        codex.write_text(f"#!{sys.executable}\nUSAGE = {USAGE!r}\n" + FAKE_CODEX)
+        codex.chmod(0o700)
+        self.host = self.root / "host-codex"
+        self.host.mkdir()
+        self.auth = self.host / "auth.json"
+        self.auth.write_text('{"token":"offline fixture"}\n')
+        self.auth.chmod(0o644)
+        (self.host / "config.toml").write_text('[mcp_servers.host]\ncommand = "host-only"\n')
+        (self.host / "AGENTS.md").write_text("Host-only instructions\n")
+        (self.host / "history.jsonl").write_text("Host history\n")
+        self.config = CodexConfig(auth_source=self.host, extra_args=("--worker-test",),
+                                  launcher_path=os.pathsep.join((str(bin_dir), os.defpath)))
+        self.goal = Goal("codex-test", "Update value", ("value returns 42",))
+
+    def run_worker(self, objective, *, config=None, tool_seconds=2,
+                   model="worker-model", effort="medium"):
+        repo = create_repo(self.root, "repo", {
+            "file.py": "def value(): return 0\n",
+            "AGENTS.md": "Inherited instructions\n",
+            ".codex/config.toml": "Inherited project config\n",
+        })
+        run_dir = self.root / "run"
+        meminfo = self.root / "meminfo"
+        meminfo.write_text("MemAvailable: 8000000 kB\n")
+        unit = TaskUnit("update", objective, ("file.py",),
+                        contracts=(ContractSpec("file.py", ("value",)),),
+                        model=model, effort=effort, eta_seconds=2)
+        manifest = PlanManifest(self.goal, (unit,), RULES)
+        processes = CodexProcesses(self.config if config is None else config)
+
+        def verify(checkout, _):
+            return Verification("return 42" in (checkout / "file.py").read_text(),
+                                "checked file content")
+
+        limits = Limits(heartbeat_seconds=5, tool_seconds=tool_seconds, retries=0, poll_seconds=0.02)
+        with patch.dict(os.environ, {"CODEX_HOME": str(self.host), "HOST_TEST_SECRET": "private"}):
+            result = run_goal(repo, run_dir, "codex", self.goal, planner=manifest,
+                              processes=processes, verify=verify, limits=limits, meminfo=meminfo)
+        attempt, = run_dir.glob("attempt-*")
+        events = tuple(StateStore(run_dir / "state.json").events())
+        return result.run, attempt, processes.observe(attempt), events
+
+    def test_worker_integrates_and_records_tools_usage_and_clean_home(self):
+        before = {path.name: (path.read_bytes(), path.stat().st_mode, path.stat().st_mtime_ns)
+                  for path in self.host.iterdir()}
+        result, attempt, observed, journal = self.run_worker("Set value")
+        self.assertEqual(result.state.status, "passed")
+        self.assertEqual(git(result.integration_repo, "show", f"{result.commit}:file.py"),
+                         "def value(): return 42")
+        self.assertEqual(git(self.root / "repo", "status", "--porcelain"), "")
+        tools = [event for _, event in observed.events if event.get("event", "").startswith("tool_")]
+        self.assertEqual(tools, [
+            {"event": "tool_start", "tool_id": "item_2", "tool": "command"},
+            {"event": "tool_end", "tool_id": "item_2", "tool": "command"},
+        ])
+        raw = (attempt / "codex_events.jsonl").read_bytes()
+        events = [json.loads(line) for line in raw.splitlines()]
+        self.assertEqual([event.get("type") for event in events],
+                         ["thread.started", "item.started", "item.completed", None, "turn.completed"])
+        self.assertEqual(raw, b"".join((json.dumps(event) + "\n").encode() for event in events))
+        self.assertIn("fake diagnostic", (attempt / "worker.log").read_text())
+        self.assertEqual(json.loads((attempt / "usage.json").read_text()), USAGE)
+        capture, = (event for event in journal if event.event == "capture_intent")
+        self.assertEqual(json.loads(capture.data["deviations"]),
+                         [{"event": "plan_deviation", "reason": "local workaround"}])
+
+        home, = (attempt / "home").iterdir()
+        self.assertEqual(stat.S_IMODE(home.stat().st_mode), 0o700)
+        self.assertEqual({p.name for p in home.iterdir()}, {"auth.json", "config.toml"})
+        self.assertEqual((home / "auth.json").read_bytes(), before["auth.json"][0])
+        self.assertEqual(stat.S_IMODE((home / "auth.json").stat().st_mode), 0o600)
+        self.assertNotIn("mcp_servers", (home / "config.toml").read_text())
+        self.assertEqual(before, {
+            path.name: (path.read_bytes(), path.stat().st_mode, path.stat().st_mtime_ns)
+            for path in self.host.iterdir()
+        })
+
+    def test_hanging_command_hits_tool_watchdog_without_auth(self):
+        config = CodexConfig(extra_args=self.config.extra_args, launcher_path=self.config.launcher_path)
+        result, attempt, observed, journal = self.run_worker("Hang a tool", config=config, tool_seconds=0.15)
+        self.assertEqual(result.state.status, "failed")
+        self.assertFalse(observed.alive)
+        self.assertIn({"event": "tool_start", "tool_id": "item_2", "tool": "command"},
+                      [event for _, event in observed.events])
+        failure, = (event for event in journal if event.event == "worker_failure")
+        self.assertEqual(failure.data["reason"], "tool timeout: command")
+        self.assertIn(b"item.started", (attempt / "codex_events.jsonl").read_bytes())
+        self.assertFalse((attempt / "usage.json").exists())
+        self.assertEqual(list((attempt / "home").glob("*/auth.json")), [])
+
+    def test_message_boundary_stops_supervised_codex(self):
+        result, attempt, observed, journal = self.run_worker("Request approval")
+        self.assertEqual(result.state.status, "escalated")
+        self.assertFalse(observed.alive)
+        boundary, = (event for event in journal if event.event == "boundary_intent")
+        self.assertEqual(boundary.data["scope"], "external")
+        self.assertEqual(boundary.data["reason"], "need approval")
+        self.assertIn(b"boundary", (attempt / "codex_events.jsonl").read_bytes())
+
+    def test_explicit_contract_stop_is_forwarded(self):
+        result, _, observed, journal = self.run_worker("Report contract mismatch")
+        self.assertEqual(result.state.unit_statuses["update"], "blocked_contract_mismatch")
+        self.assertFalse(observed.alive)
+        stop, = (event for event in journal if event.event == "contract_stop_intent")
+        self.assertEqual(stop.data["reason"], "API mismatch")
+
+    def test_failed_turn_uses_runner_profile_and_reports_failure(self):
+        result, attempt, observed, journal = self.run_worker(
+            "Report a turn failure", model=None, effort="low")
+        self.assertEqual(result.state.status, "failed")
+        self.assertEqual(observed.exit_code, 1)
+        self.assertFalse((attempt / "usage.json").exists())
+        failure, = (event for event in journal if event.event == "worker_failure")
+        self.assertEqual(failure.data["reason"], "fixture turn failure")
+
+    def test_planner_reads_final_message_and_validates_manifest(self):
+        config = CodexConfig(auth_source=self.auth, extra_args=self.config.extra_args,
+                             launcher_path=self.config.launcher_path)
+        goal = Goal("unicode", "Update\u2028value", ("value returns 42",))
+        plan = codex_planner(config)(goal, Decision(DecisionPolicy("balanced"), (), ()))
+        self.assertEqual(plan, PlanManifest(
+            goal, (TaskUnit("planned", "Set value", ("file.py",), eta_seconds=5),), RULES))
+
+    def test_planner_rejects_bad_jsonl_json_and_schema(self):
+        planner = codex_planner(self.config)
+        decision = Decision(DecisionPolicy("balanced"), (), ())
+        for objective, error in [("invalid JSONL", "Expecting value"),
+                                 ("invalid JSON", "Expecting property name"),
+                                 ("invalid schema", "manifest requires at least one unit")]:
+            with self.subTest(objective=objective):
+                with self.assertRaisesRegex(ValidationError, error):
+                    planner(Goal("bad", objective, ("fixture",)), decision)

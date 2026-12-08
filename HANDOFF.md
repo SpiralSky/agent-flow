@@ -1,7 +1,7 @@
-# Session 2 handoff
+# Session 3 handoff
 
-Session 2 status is **v1 complete**. Session 2 extends the Session 1 baseline at
-`66e741c`. [DESIGN.md](DESIGN.md) remains the specification.
+Session 3 adds local Codex CLI adapters to the verified v1 baseline at
+`99c9035`. [DESIGN.md](DESIGN.md) remains the specification.
 
 ## Run and resume
 
@@ -23,6 +23,21 @@ both count as heartbeat activity. Report local workarounds with
 `reason`, or `blocked_contract_mismatch` and its `reason`. A contract stop may
 include `partial_paths`. Those changes require a separate `verify_partial`
 callback before integration.
+
+For Codex, pass `CodexProcesses(config)` and optionally
+`codex_planner(config)` from `agent_flow.codex`. See the
+[README example](README.md#run-with-codex). The planner uses an empty temporary
+workspace, a read-only sandbox, and its own model and effort settings. Supply
+repository details in the goal when the planner needs them. Workers use the
+unit profile resolved by the runner from the plan and decision policy.
+`CodexConfig` supplies the worker profile fallback for unprofiled attempts.
+`extra_args` apply to workers.
+
+Each launch seeds a clean private `CODEX_HOME` with a minimal config and an
+optional mode-`0600` copy of `auth.json`. The worker attempt directory holds
+`codex_events.jsonl` and, when reported, token counts in `usage.json`. Codex
+tool events feed the existing watchdogs. Report R8 events as standalone JSON
+lines in agent messages.
 
 Use a run directory outside the caller checkout or under an ignored directory
 such as `.agent-flow/`. Keep the run directory, run ID, Git repository, and
@@ -69,15 +84,17 @@ evidence, merge recovery, an R8 hold across restart, deterministic
 candidate selection, isolated worker configuration, and caller checkout
 integrity. It uses no credentials or network calls.
 
-The workspace Git metadata is read-only. The verified bundle at
-`.agent-flow/session-2-v1.bundle` carries the Session 2 commit on `main` and
-its Session 1 ancestry.
+Session 3 exercises the Codex adapter offline with a fake CLI, including
+home isolation, commit integration, tool timeout, R8 signals, usage
+capture, and planner validation. The verified bundle at
+`.agent-flow/session-3-codex-adapter.bundle` carries the Session 3 commit on
+`main` and its v1 ancestry.
 
 ## Remaining gaps against DESIGN.md
 
-- Goal interpretation, planning, worker commands, and behavioral acceptance
-  are injected by the caller. The approval inbox is local. Interactive chat
-  intake and notification delivery require an application adapter.
+- Goal interpretation and behavioral acceptance remain caller responsibilities.
+  The approval inbox is local. Interactive chat intake and notification
+  delivery require an application adapter.
 - The optional integration-wave policy field is recorded for planners.
   The runner currently integrates in dependency and overlap order.
 - Authorization receipts and isolated Git and worker environments support

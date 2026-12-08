@@ -1,0 +1,161 @@
+"""Codex CLI adapters for the local supervisor and goal manager."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from .harness import build_codex_home, worker_environment
+from .records import Decision
+from .runner import Attempt, LocalProcesses
+from .schema import Goal, PlanManifest, ValidationError
+
+
+@dataclass(frozen=True)
+class CodexConfig:
+    codex_bin: str = "codex"
+    auth_source: str | Path | None = None
+    sandbox: str = "workspace-write"
+    default_model: str = "gpt-6.1-terra"
+    default_effort: str = "low"
+    extra_args: tuple[str, ...] = ()
+    launcher_path: str | None = None
+
+
+def _seed_home(home: Path, config: CodexConfig) -> None:
+    if config.auth_source is not None:
+        source = Path(config.auth_source).expanduser()
+        if source.is_dir():
+            source /= "auth.json"
+        with source.open("rb") as auth:
+            fd = os.open(home / "auth.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as target:
+                os.fchmod(target.fileno(), 0o600)
+                shutil.copyfileobj(auth, target)
+    with (home / "config.toml").open("x", encoding="utf-8") as stream:
+        stream.write('cli_auth_credentials_store = "file"\napproval_policy = "never"\n')
+
+
+def _argv(config, checkout, *, sandbox, model, effort, extra_args):
+    executable = os.fspath(config.codex_bin)
+    if os.path.dirname(executable):
+        executable = str(Path(executable).expanduser().absolute())
+    return [executable, "exec", "--json", "--sandbox", sandbox, "-m", model,
+            "-c", f"model_reasoning_effort={json.dumps(effort)}",
+            "-C", str(checkout), *extra_args, "-"]
+
+
+class CodexProcesses(LocalProcesses):
+    """Run Codex under the local process supervisor and persist its JSONL."""
+
+    def __init__(self, config: CodexConfig = CodexConfig()):
+        self.config = config
+        super().__init__(self._command)
+
+    def _command(self, attempt: Attempt):
+        _seed_home(Path(attempt.environment["CODEX_HOME"]), self.config)
+        unit = attempt.unit
+        model = unit.model or self.config.default_model
+        effort = (self.config.default_effort if unit.model is None and unit.effort == "low"
+                  else unit.effort)
+        argv = _argv(self.config, attempt.checkout, sandbox=self.config.sandbox,
+                     model=model, effort=effort, extra_args=self.config.extra_args)
+        bridge = Path(__file__).with_name("_codex_bridge.py").resolve()
+        return [sys.executable, "-I", str(bridge), str(attempt.directory), *argv]
+
+    def launch(self, attempt: Attempt, lock_fd: int) -> None:
+        if self.config.launcher_path is not None:
+            attempt = replace(attempt, environment={**attempt.environment,
+                                                    "PATH": self.config.launcher_path})
+        super().launch(attempt, lock_fd)
+
+
+def _planner_prompt(goal: Goal, decision: Decision) -> str:
+    inputs = {"goal": goal.to_dict(), "policy": decision.policy.to_dict(),
+              "cohorts": decision.cohorts, "inference_ids": decision.inference_ids}
+    return (
+        "Plan the supplied goal for agent-flow. Preserve the goal object exactly. "
+        "Return only a single JSON PlanManifest object, without Markdown.\n"
+        'Use schema_version 1 and mode "merge_all" for complementary work or "pick_best" '
+        "for at least two independent candidates. Include goal, units, and 3 to 5 distinct "
+        "active_rules. Each unit needs unit_id, objective, write_files (a list of exact "
+        "repository-relative file paths), and a positive eta_seconds estimate. Optional "
+        "unit fields are depends_on (unit IDs), read_files (objects with path and optional "
+        "inclusive start_line and end_line), contracts (objects with Python path and "
+        "optional provides list of symbols), model, effort (low, medium, high, xhigh), "
+        "resource_class (light or heavy), and tags (3 to 4 compact string values keyed by "
+        "complexity, coupling, test_weight, or domain). Use the supplied policy to choose "
+        "unit profiles and align the work with the acceptance criteria.\n\n"
+        + json.dumps(inputs, ensure_ascii=False)
+    )
+
+
+def _planner_output(argv, checkout, environment, prompt):
+    try:
+        with subprocess.Popen(argv, cwd=checkout, env=environment, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              start_new_session=True, umask=0o077) as process:
+            try:
+                stdout, _ = process.communicate(prompt.encode("utf-8"), timeout=300)
+            finally:
+                # Close out any tools that outlived the planner process.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if process.returncode:
+                raise ValidationError(f"Codex planner exited with code {process.returncode}")
+    except subprocess.TimeoutExpired as exc:
+        raise ValidationError("Codex planner timed out") from exc
+    except OSError as exc:
+        raise ValidationError(f"could not run Codex planner: {exc}") from exc
+    return stdout
+
+
+def codex_planner(config: CodexConfig, *, model="gpt-6.2-sol", effort="low"):
+    """Return a read-only planner callable for manager.run_goal."""
+
+    def plan(goal: Goal, decision: Decision) -> PlanManifest:
+        with tempfile.TemporaryDirectory(prefix="agent-flow-planner-") as temp:
+            checkout = Path(temp) / "workspace"
+            checkout.mkdir()
+            home = build_codex_home(temp)
+            try:
+                _seed_home(home, config)
+            except OSError as exc:
+                raise ValidationError(f"could not seed Codex planner home: {exc}") from exc
+            environment = worker_environment(
+                home, launcher_path=os.defpath if config.launcher_path is None else config.launcher_path)
+            argv = _argv(config, checkout, sandbox="read-only", model=model, effort=effort,
+                         extra_args=("--skip-git-repo-check",))
+            output = _planner_output(argv, checkout, environment, _planner_prompt(goal, decision))
+
+        final = None
+        try:
+            for line in output.splitlines():
+                event = json.loads(line)
+                if not isinstance(event, dict):
+                    raise ValidationError("Codex planner event must be an object")
+                if event.get("type") == "turn.failed":
+                    raise ValidationError("Codex planner turn failed")
+                item = event.get("item")
+                if (event.get("type") == "item.completed" and isinstance(item, dict)
+                        and item.get("type") == "agent_message"):
+                    final = item.get("text")
+            if not isinstance(final, str):
+                raise ValidationError("Codex planner produced no final message")
+            manifest = PlanManifest.from_json(final)
+        except (ValueError, RecursionError) as exc:
+            raise ValidationError(f"invalid Codex planner output: {exc}") from exc
+        if manifest.goal != goal:
+            raise ValidationError("Codex planner changed the intake goal")
+        return manifest
+
+    return plan

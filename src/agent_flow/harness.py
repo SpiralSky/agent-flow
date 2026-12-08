@@ -22,7 +22,10 @@ R8 = """R8 Worker Contingency Playbook
    passing work, mark only this unit blocked_contract_mismatch with evidence,
    and exit cleanly.
 3. If a security, sudo, external-action, or paid-spend boundary is reached,
-   hard stop and escalate before taking the action."""
+   hard stop and escalate before taking the action.
+Report these events as standalone JSON lines with "event" and "reason" fields.
+Use "scope" for a boundary and "partial_paths" for independently passing
+files in a contract mismatch."""
 
 
 @dataclass(frozen=True)

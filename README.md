@@ -25,6 +25,26 @@ Each command emits JSON on stdout. Exit code 0 indicates a successful command,
 error. Write overlaps are reported by `validate-manifest` for scheduling.
 `check-host` reports the live 0.5 and 4 GiB default thresholds per worker.
 
+## Run with Codex
+
+Pass the Codex adapters and your verifier to the Python entry point. Set
+`launcher_path` explicitly if the Codex executable or its dependencies are
+outside the runner's default PATH.
+
+```python
+from agent_flow.codex import CodexConfig, CodexProcesses, codex_planner
+from agent_flow.manager import run_goal
+
+config = CodexConfig(auth_source="/path/to/clean-codex-home/auth.json",
+                     launcher_path="/path/to/codex/bin:/usr/bin:/bin")
+result = run_goal(repo, run_dir, run_id, goal, planner=codex_planner(config),
+                  processes=CodexProcesses(config), verify=verify)
+```
+
+Use a frozen `PlanManifest` in place of `codex_planner(config)` when you
+already have a plan. Use a private run directory for the isolated home and
+attempt logs. The adapter copies only the explicitly supplied auth file.
+
 ## Example manifest
 
 ```json
