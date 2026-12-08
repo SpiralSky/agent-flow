@@ -1,20 +1,86 @@
-"""Command-line entry points for repository and host checks."""
+"""Run agent-flow goals and inspect manifests, run state, and host checks."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
+import subprocess
 import sys
 from dataclasses import asdict
 from pathlib import Path
 
+from .codex import CodexConfig, CodexProcesses, codex_planner
 from .harness import MEMORY_KIB, check_contracts, detect_write_conflicts, mem_available_kib
-from .schema import PlanManifest
+from .manager import run_goal
+from .records import stable_id
+from .runner import Verification
+from .schema import Goal, PlanManifest, ValidationError, _identifier
 from .state import StateStore
 
 
 def _manifest(path: Path) -> PlanManifest:
     return PlanManifest.from_json(path.read_text(encoding="utf-8"))
+
+
+def _run(args):
+    repo = args.repo.expanduser().resolve(strict=True)
+    directory = args.run_dir.expanduser().resolve()
+    objective = (args.goal_file.expanduser().read_text(encoding="utf-8").rstrip("\n")
+                 if args.goal_file is not None else args.goal)
+    criteria = tuple(args.acceptance)
+    run_id = args.run_id if args.run_id is not None else stable_id(
+        "run", [str(repo), str(directory), objective, criteria, args.tradeoff])
+    _identifier(run_id)
+    if not args.verify_cmd.strip():
+        raise ValidationError("--verify-cmd must be nonempty")
+    for option in ("model", "planner_model", "planner_effort"):
+        value = getattr(args, option)
+        if value is not None and not value.strip():
+            raise ValidationError(f"--{option.replace('_', '-')} must be nonempty")
+
+    manifest = _manifest(args.manifest.expanduser()) if args.manifest is not None else None
+    goal = Goal(run_id, objective, criteria, args.tradeoff)
+    if manifest is not None:
+        frozen = manifest.goal
+        if (goal.objective, goal.acceptance_criteria, goal.tradeoff) != (
+                frozen.objective, frozen.acceptance_criteria, frozen.tradeoff):
+            raise ValidationError("goal, acceptance criteria, and tradeoff must match the manifest")
+        goal = frozen
+
+    executable = str(args.codex_bin.expanduser().absolute()) if args.codex_bin else "codex"
+    binary = shutil.which(executable)
+    if binary is None:
+        raise ValidationError(f"Codex executable not found or not executable: {executable}")
+    auth = args.auth_source.expanduser().absolute() if args.auth_source is not None else None
+    if auth is not None:
+        if auth.is_dir():
+            auth /= "auth.json"
+        if not auth.is_file() or not os.access(auth, os.R_OK):
+            raise ValidationError(f"Codex auth source is not a readable file: {auth}")
+    launcher_path = os.pathsep.join(os.path.abspath(entry) for entry in os.get_exec_path())
+    config = CodexConfig(codex_bin=str(Path(binary).absolute()), auth_source=auth,
+                         launcher_path=launcher_path)
+    planner = manifest if manifest is not None else codex_planner(
+        config, repo=repo, model=args.planner_model, effort=args.planner_effort)
+
+    def verify(checkout, _):
+        result = subprocess.run(args.verify_cmd, cwd=checkout, shell=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                encoding="utf-8", errors="replace")
+        return Verification(result.returncode == 0, result.stdout)
+
+    managed = run_goal(repo, directory, run_id, goal, planner=planner,
+                       processes=CodexProcesses(config), verify=verify,
+                       worker_model=args.model, worker_effort=args.effort)
+    run = managed.run
+    summary = {"status": run.state.status, "commit": run.commit,
+               "integration_repo": str(run.integration_repo),
+               "unit_statuses": run.state.unit_statuses, "decision_id": managed.decision_id,
+               "record_count": len(managed.record_ids)}
+    print(json.dumps(summary, sort_keys=True, separators=(",", ":")))
+    return int(run.state.status != "passed")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -28,10 +94,29 @@ def main(argv: list[str] | None = None) -> int:
     state = commands.add_parser("inspect-state", help="print the latest durable run state")
     state.add_argument("state_path", type=Path)
     commands.add_parser("check-host", help="report live memory admission")
+    run = commands.add_parser("run", help="plan, execute, and verify a goal with Codex")
+    run.add_argument("--repo", required=True, type=Path)
+    run.add_argument("--run-dir", required=True, type=Path)
+    run.add_argument("--run-id")
+    goal = run.add_mutually_exclusive_group(required=True)
+    goal.add_argument("--goal")
+    goal.add_argument("--goal-file", type=Path)
+    run.add_argument("--acceptance", required=True, action="append")
+    run.add_argument("--verify-cmd", required=True, help="shell command for acceptance verification")
+    run.add_argument("--tradeoff", choices=("fast", "balanced", "cheap"), default="balanced")
+    run.add_argument("--codex-bin", type=Path)
+    run.add_argument("--auth-source", type=Path)
+    run.add_argument("--model")
+    run.add_argument("--effort", choices=("low", "medium", "high", "xhigh"))
+    run.add_argument("--planner-model", default="gpt-6.2-sol")
+    run.add_argument("--planner-effort", default="low")
+    run.add_argument("--manifest", type=Path, help="frozen plan to use without invoking a planner")
     args = parser.parse_args(argv)
 
     try:
         match args.command:
+            case "run":
+                return _run(args)
             case "validate-manifest":
                 plan = _manifest(args.path)
                 result = {"valid": True, "goal_id": plan.goal.goal_id, "units": len(plan.units),

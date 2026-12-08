@@ -1,9 +1,22 @@
-# Session 3 handoff
+# Session 4 handoff
 
-Session 3 adds local Codex CLI adapters to the verified v1 baseline at
-`99c9035`. [DESIGN.md](DESIGN.md) remains the specification.
+Session 4 adds a standalone run command and repository inspection to the
+Codex adapters at `3d1d475`. [DESIGN.md](DESIGN.md) remains the specification.
 
 ## Run and resume
+
+```bash
+agent-flow run --repo /path/to/repo --run-dir /path/to/private/run \
+  --goal-file goal.txt --acceptance 'The test suite passes' \
+  --verify-cmd 'python3 -m unittest discover -s tests' --auth-source /path/to/auth.json
+```
+
+Use `--acceptance` once per criterion. Reuse the same arguments to resume,
+including `--run-id` if supplied. The default ID is derived from the repository,
+run directory, and goal inputs. `--model` and `--effort` set worker profiles.
+`--planner-model` and `--planner-effort` control planning. `--manifest` skips
+planning when the objective, criteria, and tradeoff match the frozen plan.
+The verifier's combined stdout and stderr become evidence in the run journal.
 
 Use `agent_flow.manager.run_goal()` on Linux with Python 3.11+ and local Git
 support for `merge-tree --write-tree`. No Python dependencies are required.
@@ -25,11 +38,11 @@ include `partial_paths`. Those changes require a separate `verify_partial`
 callback before integration.
 
 For Codex, pass `CodexProcesses(config)` and optionally
-`codex_planner(config)` from `agent_flow.codex`. See the
-[README example](README.md#run-with-codex). The planner uses an empty temporary
-workspace, a read-only sandbox, and its own model and effort settings. Supply
-repository details in the goal when the planner needs them. Workers use the
-unit profile resolved by the runner from the plan and decision policy.
+`codex_planner(config, repo=repo)` from `agent_flow.codex`. The planner uses
+the committed `HEAD` files in a read-only sandbox with separate model and
+effort settings. Omit `repo` for an empty planner workspace. Workers use the
+unit profile resolved by the runner from the plan and decision policy, with
+CLI overrides applied when supplied. See the [README example](README.md#run-with-codex).
 `CodexConfig` supplies the worker profile fallback for unprofiled attempts.
 `extra_args` apply to workers.
 
@@ -89,6 +102,10 @@ home isolation, commit integration, tool timeout, R8 signals, usage
 capture, and planner validation. The verified bundle at
 `.agent-flow/session-3-codex-adapter.bundle` carries the Session 3 commit on
 `main` and its v1 ancestry.
+
+Session 4 exercises committed-tree inspection with a dirty caller checkout,
+shell verification success and failure, and Java integration from a frozen
+manifest. Its verified bundle is `.agent-flow/session-4-planner-cli.bundle`.
 
 ## Remaining gaps against DESIGN.md
 

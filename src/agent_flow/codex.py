@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .harness import build_codex_home, worker_environment
 from .records import Decision
-from .runner import Attempt, LocalProcesses
+from .runner import Attempt, LocalGit, LocalProcesses
 from .schema import Goal, PlanManifest, ValidationError
 
 
@@ -83,6 +83,9 @@ def _planner_prompt(goal: Goal, decision: Decision) -> str:
     return (
         "Plan the supplied goal for agent-flow. Preserve the goal object exactly. "
         "Return only a single JSON PlanManifest object, without Markdown.\n"
+        "Inspect workspace files when present to understand the repository structure, "
+        "build files, and existing code. Declare contracts only for Python files and "
+        "omit contracts for non-Python files such as .java, .gradle, and .md.\n"
         'Use schema_version 1 and mode "merge_all" for complementary work or "pick_best" '
         "for at least two independent candidates. Include goal, units, and 3 to 5 distinct "
         "active_rules. Each unit needs unit_id, objective, write_files (a list of exact "
@@ -119,13 +122,17 @@ def _planner_output(argv, checkout, environment, prompt):
     return stdout
 
 
-def codex_planner(config: CodexConfig, *, model="gpt-6.2-sol", effort="low"):
+def codex_planner(config: CodexConfig, *, repo: str | Path | None = None,
+                  model="gpt-6.2-sol", effort="low"):
     """Return a read-only planner callable for manager.run_goal."""
 
     def plan(goal: Goal, decision: Decision) -> PlanManifest:
         with tempfile.TemporaryDirectory(prefix="agent-flow-planner-") as temp:
             checkout = Path(temp) / "workspace"
-            checkout.mkdir()
+            if repo is None:
+                checkout.mkdir()
+            else:
+                LocalGit().export_head(Path(repo).expanduser(), checkout)
             home = build_codex_home(temp)
             try:
                 _seed_home(home, config)

@@ -21,15 +21,32 @@ python3 -m unittest discover -s tests -v
 ```
 
 Each command emits JSON on stdout. Exit code 0 indicates a successful command,
-1 indicates a contract failure, and 2 indicates invalid input or an operational
-error. Write overlaps are reported by `validate-manifest` for scheduling.
+1 indicates a non-passing run or contract failure, and 2 indicates invalid
+input or an operational error. Write overlaps are reported by
+`validate-manifest` for scheduling.
 `check-host` reports the live 0.5 and 4 GiB default thresholds per worker.
 
 ## Run with Codex
 
-Pass the Codex adapters and your verifier to the Python entry point. Set
-`launcher_path` explicitly if the Codex executable or its dependencies are
-outside the runner's default PATH.
+Use a clean Git checkout and a private run directory. The verification command
+runs in an isolated checkout of the integration candidate. For example, in a
+Java project with a Gradle wrapper:
+
+```bash
+agent-flow run --repo /path/to/java-project --run-dir /path/to/private/run \
+  --goal 'Add tests for empty requests' --acceptance 'The Gradle test suite passes' \
+  --verify-cmd './gradlew test' --auth-source /path/to/auth.json
+```
+
+From a source checkout, use `PYTHONPATH=src python3 -m agent_flow run` with the
+same flags. Use `--goal-file` to read the objective from a file. Pass
+`--manifest plan.json` to skip planning, with goal text, acceptance criteria,
+and tradeoff matching the manifest. The JSON summary reports the status and
+the commit in the separate integration repository.
+
+For Python callers, pass the Codex adapters and your verifier to the entry
+point. Set `launcher_path` explicitly if the Codex executable or its
+dependencies are outside the runner's default PATH.
 
 ```python
 from agent_flow.codex import CodexConfig, CodexProcesses, codex_planner
@@ -37,13 +54,14 @@ from agent_flow.manager import run_goal
 
 config = CodexConfig(auth_source="/path/to/clean-codex-home/auth.json",
                      launcher_path="/path/to/codex/bin:/usr/bin:/bin")
-result = run_goal(repo, run_dir, run_id, goal, planner=codex_planner(config),
+result = run_goal(repo, run_dir, run_id, goal, planner=codex_planner(config, repo=repo),
                   processes=CodexProcesses(config), verify=verify)
 ```
 
-Use a frozen `PlanManifest` in place of `codex_planner(config)` when you
-already have a plan. Use a private run directory for the isolated home and
-attempt logs. The adapter copies only the explicitly supplied auth file.
+The planner inspects a temporary snapshot of committed `HEAD` in a read-only
+sandbox. Use a frozen `PlanManifest` when you already have a plan. Declare
+`contracts` only for Python files. The adapter copies only the explicitly
+supplied auth file.
 
 ## Example manifest
 

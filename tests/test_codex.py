@@ -49,10 +49,16 @@ if args[args.index("--sandbox") + 1] == "read-only":
     assert args[args.index("-c") + 1] == 'model_reasoning_effort="low"'
     assert "--skip-git-repo-check" in args and "--worker-test" not in args
     assert found == {"auth.json", "config.toml"}
-    assert not list(Path.cwd().iterdir())
     inputs = json.loads(prompt.split("\\n\\n", 1)[1])
     assert inputs["policy"]["worker_count"] == 4
     goal = inputs["goal"]
+    if goal["objective"] == "Inspect committed tree":
+        assert {path.name for path in Path.cwd().iterdir()} == {"file.py", "build.gradle"}
+        assert Path("file.py").read_text() == "VALUE = 0\\n"
+        assert "plugins" in Path("build.gradle").read_text()
+        assert "contracts only for Python files" in prompt
+    else:
+        assert not list(Path.cwd().iterdir())
     if goal["objective"] == "invalid JSONL":
         print("not an event", flush=True)
     elif goal["objective"] == "invalid JSON":
@@ -226,6 +232,28 @@ class CodexTests(unittest.TestCase):
         plan = codex_planner(config)(goal, Decision(DecisionPolicy("balanced"), (), ()))
         self.assertEqual(plan, PlanManifest(
             goal, (TaskUnit("planned", "Set value", ("file.py",), eta_seconds=5),), RULES))
+
+    def test_planner_sees_only_committed_head_of_dirty_repo(self):
+        repo = create_repo(self.root, "repo", {
+            "file.py": "VALUE = 0\n", "build.gradle": "plugins { id 'java' }\n",
+        })
+        (repo / "file.py").write_text("VALUE = 1\n")
+        (repo / "staged.txt").write_text("staged\n")
+        git(repo, "add", "file.py", "staged.txt")
+        (repo / "file.py").write_text("VALUE = 2\n")
+        (repo / "untracked.txt").write_text("untracked\n")
+        status = git(repo, "status", "--porcelain")
+        paths = (".git/HEAD", ".git/index", "file.py", "build.gradle", "staged.txt", "untracked.txt")
+        before = {name: (repo / name).read_bytes() for name in paths}
+        head = git(repo, "rev-parse", "HEAD")
+
+        goal = Goal("inspect", "Inspect committed tree", ("preserve the caller repo",))
+        plan = codex_planner(self.config, repo=repo)(goal, Decision(DecisionPolicy("balanced"), (), ()))
+
+        self.assertEqual(plan.goal, goal)
+        self.assertEqual(git(repo, "rev-parse", "HEAD"), head)
+        self.assertEqual({name: (repo / name).read_bytes() for name in paths}, before)
+        self.assertEqual(git(repo, "status", "--porcelain"), status)
 
     def test_planner_rejects_bad_jsonl_json_and_schema(self):
         planner = codex_planner(self.config)

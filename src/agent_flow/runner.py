@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -232,6 +233,12 @@ class LocalGit:
             raise ValidationError("caller checkout must be clean and stable before pinning")
         return head
 
+    def export_head(self, source: Path, target: Path) -> None:
+        """Export the committed HEAD tree without using the source index."""
+        self._git(target.parent, "clone", "--quiet", "--depth=1", "--single-branch",
+                  "--no-tags", "--template=", source.resolve().as_uri(), str(target))
+        shutil.rmtree(target / ".git")
+
     def prepare(self, source, target, base):
         if target.exists():
             raise FileExistsError(target)
@@ -378,7 +385,7 @@ class Runner:
                  verify: Verifier, *, git: Git | None = None, policy: DecisionPolicy | None = None,
                  approvals: Approvals | None = None, limits=Limits(), meminfo="/proc/meminfo",
                  clock=time.monotonic, sleep=time.sleep, launcher_path=os.defpath,
-                 run_context=None, verify_partial=None):
+                 run_context=None, verify_partial=None, worker_model=None, worker_effort=None):
         self.repo = Path(repo).resolve(strict=True)
         self.directory = Path(run_dir).resolve()
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -399,7 +406,12 @@ class Runner:
         self.clock = clock
         self.sleep = sleep
         self.launcher_path = launcher_path
+        self.worker_overrides = {key: value for key, value in
+                                 (("model", worker_model), ("effort", worker_effort))
+                                 if value is not None}
         units = tuple(self._profile(unit) for unit in manifest.units)
+        if self.worker_overrides:
+            units = tuple(replace(unit, **self.worker_overrides) for unit in units)
         self.order = _topological(units)
         self.etas = {unit.unit_id: eta_prior_seconds(unit) for unit in self.order}
         self.run_context = {} if run_context is None else run_context
@@ -437,6 +449,8 @@ class Runner:
                          "manifest": self.manifest.to_dict(), "policy": self.policy.to_dict(),
                          "limits": vars(self.limits), "context": self.run_context,
                          "partial_verification": self.verify_partial is not None}
+        if self.worker_overrides:
+            identity_data["worker_overrides"] = self.worker_overrides
         if saved is None:
             base = self.git.pin(self.repo)
             atomic_json(plan_path, {**identity_data, "base": base})

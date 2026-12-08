@@ -9,9 +9,42 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from agent_flow.cli import main
-from agent_flow.schema import RunState
+from agent_flow.records import Records
+from agent_flow.schema import Goal, PlanManifest, RunState, TaskUnit
 from agent_flow.state import StateStore
 from test_schema import manifest
+from test_smoke_cross_repo import RULES, create_repo, git
+
+
+FAKE_CODEX = """
+import json
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+assert Path(args[args.index("-C") + 1]) == Path.cwd()
+prompt = sys.stdin.read()
+if args[args.index("--sandbox") + 1] == "read-only":
+    assert not frozen
+    assert args[args.index("-m") + 1] == "planner-fixture"
+    assert args[args.index("-c") + 1] == 'model_reasoning_effort="high"'
+    assert Path(filename).read_text() == original
+    goal = json.loads(prompt.split("\\n\\n", 1)[1])["goal"]
+    plan = {"goal": goal, "active_rules": rules, "units": [{
+        "unit_id": "update", "objective": "Update the file", "write_files": [filename],
+        "eta_seconds": 5, "contracts": [{"path": filename, "provides": ["value"]}],
+    }]}
+    print(json.dumps({"type": "item.completed", "item": {
+        "type": "agent_message", "text": json.dumps(plan)}}))
+else:
+    assert args[args.index("--sandbox") + 1] == "workspace-write"
+    assert args[args.index("-m") + 1] == "worker-fixture"
+    assert args[args.index("-c") + 1] == 'model_reasoning_effort="medium"'
+    assert "Owned write files\\n" + filename in prompt
+    assert Path(filename).read_text() == original
+    Path(filename).write_text(updated)
+print(json.dumps({"type": "turn.completed"}))
+"""
 
 
 class CLITests(unittest.TestCase):
@@ -70,3 +103,89 @@ class CLITests(unittest.TestCase):
         host = self.cli("check-host")
         self.assertEqual(host.returncode, 0, host.stderr)
         self.assertEqual(json.loads(host.stdout)["resources"]["light"]["required_kib"], 524288)
+
+    def run_command(self, filename, original, updated, *, frozen=False):
+        repo = create_repo(self.repo, "target", {filename: original})
+        codex = self.repo / "fake-codex"
+        codex.write_text(
+            f"#!{sys.executable}\n"
+            f"{filename=}\n{original=}\n{updated=}\n{frozen=}\nrules = {RULES!r}\n" + FAKE_CODEX)
+        codex.chmod(0o700)
+        run_dir = self.repo / "run"
+        goal = Goal("fixture-goal", "Update the target", ("File has the new value", "Caller stays clean"),
+                    "cheap" if frozen else "balanced", "structured")
+        args = ["run", "--repo", str(repo), "--run-dir", str(run_dir),
+                "--codex-bin", str(codex), "--model", "worker-fixture", "--effort", "medium",
+                "--planner-model", "planner-fixture", "--planner-effort", "high"]
+        for criterion in goal.acceptance_criteria:
+            args.extend(["--acceptance", criterion])
+        if frozen:
+            goal_file = self.repo / "goal.txt"
+            goal_file.write_text(goal.objective + "\n")
+            self.manifest.write_text(PlanManifest(
+                goal, (TaskUnit("update", "Update the file", (filename,), eta_seconds=5),),
+                RULES).to_json())
+            args.extend(["--goal-file", str(goal_file), "--manifest", str(self.manifest),
+                         "--tradeoff", "cheap", "--run-id", "fixture-run"])
+        else:
+            args.extend(["--goal", goal.objective])
+        return repo, run_dir, args
+
+    def invoke_run(self, args, verify):
+        env = {**os.environ, "PYTHONPATH": str(Path.cwd() / "src")}
+        return subprocess.run(
+            [sys.executable, "-m", "agent_flow", *args, "--verify-cmd", verify],
+            capture_output=True, text=True, env=env, cwd=self.repo, timeout=15,
+        )
+
+    def check_run(self, result, repo, run_dir, filename, updated, *, passed):
+        self.assertEqual(result.returncode, 0 if passed else 1, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(set(summary), {
+            "status", "commit", "integration_repo", "unit_statuses", "decision_id", "record_count",
+        })
+        self.assertEqual(summary["status"], "passed" if passed else "failed")
+        self.assertEqual(summary["unit_statuses"], {"update": "passed"})
+        integration = Path(summary["integration_repo"])
+        self.assertEqual(integration, run_dir / "integration")
+        self.assertEqual(summary["commit"], git(integration, "rev-parse", "agent-flow-accepted"))
+        self.assertEqual(git(integration, "show", f"{summary['commit']}:{filename}"), updated.strip())
+        records = Records(run_dir / "records.sqlite")
+        self.assertIsNotNone(records.get(summary["decision_id"]))
+        journal = records.items("journal")
+        self.assertGreater(summary["record_count"], 0)
+        self.assertEqual(summary["record_count"], len(journal))
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+        return journal
+
+    def test_run_plans_and_passes_shell_verification(self):
+        original, updated = "def value(): return 0\n", "def value(): return 42\n"
+        repo, run_dir, args = self.run_command("value.py", original, updated)
+        verify = "echo verifier-ok; grep -qx 'def value(): return 42' value.py"
+        result = self.invoke_run(args, verify)
+        journal = self.check_run(result, repo, run_dir, "value.py", updated, passed=True)
+        self.assertTrue(any(entry["data"].get("evidence") == "verifier-ok\n"
+                            for _, entry in journal))
+        self.assertEqual((repo / "value.py").read_text(), original)
+
+    def test_run_exits_one_when_shell_verification_fails(self):
+        original, updated = "def value(): return 0\n", "def value(): return 42\n"
+        repo, run_dir, args = self.run_command("value.py", original, updated)
+        result = self.invoke_run(args, "echo verifier-failed >&2; exit 7")
+        journal = self.check_run(result, repo, run_dir, "value.py", updated, passed=False)
+        self.assertTrue(any(entry["data"].get("evidence") == "verifier-failed\n"
+                            for _, entry in journal))
+
+    def test_run_integrates_non_python_frozen_manifest(self):
+        original, updated = "class Main {}\n", "class Main { int value = 42; }\n"
+        repo, run_dir, args = self.run_command("Main.java", original, updated, frozen=True)
+        result = self.invoke_run(args, "grep -qx 'class Main { int value = 42; }' Main.java")
+        self.check_run(result, repo, run_dir, "Main.java", updated, passed=True)
+
+    def test_run_rejects_invalid_config(self):
+        _, _, args = self.run_command("Main.java", "class Main {}\n", "", frozen=True)
+        args[args.index("--tradeoff") + 1] = "fast"
+        result = self.invoke_run(args, "true")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("must match the manifest", result.stderr)
+        self.assertEqual(result.stdout, "")
