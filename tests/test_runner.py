@@ -1,0 +1,191 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from agent_flow.runner import Limits, LocalProcesses, Observation, Runner, Verification
+from agent_flow.schema import ContractSpec, Goal, PlanManifest, TaskUnit
+from test_smoke_cross_repo import RULES, SimulatedCrash, create_repo, git, worker
+
+
+class FakeProcesses:
+    def __init__(self, script):
+        self.script = script
+        self.attempts = []
+        self.observations = {}
+        self.stopped = []
+        self.now = 0
+
+    def launch(self, attempt, lock_fd):
+        self.attempts.append(attempt)
+        self.observations[attempt.directory] = self.script(attempt, self.now)
+
+    def observe(self, directory):
+        return self.observations.get(directory, Observation())
+
+    def stop(self, directory):
+        self.stopped.append(directory)
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+class RunnerTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.repo = create_repo(self.root, "repo", {"file.py": "VALUE = 0\n"})
+        self.meminfo = self.root / "meminfo"
+        self.meminfo.write_text("MemAvailable: 8000000 kB\n")
+        self.goal = Goal("goal", "finish locally", ("check locally",))
+
+    def runner(self, units, processes, limits=Limits(), *, path="run", verify=None):
+        return Runner(self.repo, self.root / path, PlanManifest(self.goal, units, RULES),
+                      path, processes, verify or (lambda *_: Verification(True, "passed")),
+                      limits=limits, meminfo=self.meminfo, clock=lambda: processes.now,
+                      sleep=processes.advance)
+
+    def test_parallel_processes_and_dependencies(self):
+        def script(attempt, now):
+            (attempt.checkout / (attempt.unit.unit_id + ".txt")).write_text("changed")
+            if attempt.unit.unit_id == "a":
+                return Observation(started=now, alive=True)
+            return Observation(started=now, finished=now, exit_code=0)
+        processes = FakeProcesses(script)
+
+        def release_first(seconds):
+            self.assertEqual([a.unit.unit_id for a in processes.attempts], ["a", "b"])
+            first = processes.attempts[0]
+            processes.observations[first.directory] = Observation(0, 0, 0)
+            processes.advance(seconds)
+
+        units = (TaskUnit("a", "first", ("a.txt",)), TaskUnit("b", "independent", ("b.txt",)),
+                 TaskUnit("c", "dependent", ("c.txt",), depends_on=("a",)))
+        runner = self.runner(units, processes)
+        runner.sleep = release_first
+        result = runner.run()
+        self.assertEqual(result.state.status, "passed")
+        self.assertEqual([a.unit.unit_id for a in processes.attempts], ["a", "b", "c"])
+        self.assertTrue((processes.attempts[2].checkout / "a.txt").is_file())
+        events = tuple(runner.store.events())
+        self.assertEqual([e.unit_id for e in events if e.event == "integrated"], ["a", "b", "c"])
+
+    def test_launch_recovery_does_not_launch_twice(self):
+        class CrashAfterLaunch(FakeProcesses):
+            def launch(self, attempt, lock_fd):
+                super().launch(attempt, lock_fd)
+                raise SimulatedCrash
+        processes = CrashAfterLaunch(lambda attempt, now: Observation(now, now, 0))
+        units = (TaskUnit("a", "one", ()),)
+        with self.assertRaises(SimulatedCrash):
+            self.runner(units, processes).run()
+        resumed = self.runner(units, processes).run()
+        self.assertEqual(resumed.state.status, "passed")
+        self.assertEqual(len(processes.attempts), 1)
+
+    def test_timeouts_stop_attempts_and_identical_failure_budget(self):
+        cases = (
+            ("tool", Limits(tool_seconds=1, heartbeat_seconds=10, poll_seconds=1),
+             ((0, {"event": "tool_start", "tool_id": "verify"}),), "tool timeout: verify"),
+            ("heartbeat", Limits(heartbeat_seconds=1, poll_seconds=1), (), "heartbeat timeout"),
+            ("deadline", Limits(heartbeat_seconds=120, poll_seconds=40), (), "ETA deadline exceeded"),
+        )
+        for path, limits, events, reason in cases:
+            with self.subTest(path=path):
+                def script(_, now):
+                    adjusted = tuple((now + offset, event) for offset, event in events)
+                    return Observation(started=now, events=adjusted, alive=True)
+                processes = FakeProcesses(script)
+                units = (TaskUnit("a", "timed worker", (), eta_seconds=1),)
+                runner = self.runner(units, processes, limits, path=path)
+                result = runner.run()
+                evidence = [e.data for e in runner.store.events() if e.event == "worker_failure"]
+                self.assertEqual(result.state.status, "failed")
+                self.assertEqual([item["reason"] for item in evidence], [reason, reason])
+                self.assertEqual([item["consecutive"] for item in evidence], [1, 2])
+                self.assertEqual(len(processes.stopped), 2)
+                self.assertEqual(len(processes.attempts), 2)
+
+    def test_local_supervisor_applies_a_tool_timeout(self):
+        argv = worker("""
+import json
+import time
+print(json.dumps({"event": "tool_start", "tool": "check", "tool_id": "test-id"}), flush=True)
+time.sleep(10)
+""")
+        units = (TaskUnit("a", "do not run an overdue tool", ()),)
+        runner = Runner(self.repo, self.root / "tool", PlanManifest(self.goal, units, RULES),
+                        "tool", LocalProcesses(argv), lambda *_: Verification(True, "passed"),
+                        limits=Limits(tool_seconds=0.15, retries=0, poll_seconds=0.25),
+                        meminfo=self.meminfo)
+        self.assertEqual(runner.run().state.status, "failed")
+        evidence = [e.data["reason"] for e in runner.store.events() if e.event == "worker_failure"]
+        self.assertEqual(evidence, ["tool timeout: check"])
+
+    def test_bounded_autofix_and_unowned_move_isolated(self):
+        def script(attempt, now):
+            if attempt.unit.unit_id == "a":
+                source = ("def okay(): return 1\n" if "Resolve prior local failure" in attempt.prompt
+                          else "broken =\n")
+                (attempt.checkout / "file.py").write_text(source)
+            elif attempt.unit.unit_id == "b":
+                (attempt.checkout / "file.py").rename(attempt.checkout / "moved.py")
+            else:
+                (attempt.checkout / "independent.txt").write_text("ok")
+            return Observation(now, now, 0)
+        units = (TaskUnit("a", "fix syntax", ("file.py",), contracts=(ContractSpec("file.py", ("okay",)),)),
+                 TaskUnit("b", "invalid move", ("moved.py",)),
+                 TaskUnit("c", "must skip", (), depends_on=("b",)),
+                 TaskUnit("d", "independent", ("independent.txt",)))
+        processes = FakeProcesses(script)
+        runner = self.runner(units, processes)
+        result = runner.run()
+        self.assertEqual(result.state.status, "blocked")
+        self.assertEqual(result.state.unit_statuses, {
+            "a": "passed", "b": "blocked_contract_mismatch", "c": "skipped", "d": "passed",
+        })
+        self.assertEqual([attempt.unit.unit_id for attempt in processes.attempts].count("a"), 2)
+        self.assertEqual([attempt.unit.unit_id for attempt in processes.attempts].count("b"), 2)
+        self.assertIn("def okay", git(result.integration_repo, "show", f"{result.commit}:file.py"))
+        self.assertIn("independent.txt", git(result.integration_repo, "ls-tree", "--name-only", result.commit))
+        self.assertNotIn("moved.py", git(result.integration_repo, "ls-tree", "--name-only", result.commit))
+
+    def test_r8_can_integrate_independently_verified_partial_work(self):
+        def script(attempt, now):
+            (attempt.checkout / "file.py").write_text("draft = \n")
+            (attempt.checkout / "partial.py").write_text("def part(): return 42\n")
+            event = {"event": "blocked_contract_mismatch", "reason": "missing dependency",
+                     "partial_paths": ["partial.py"]}
+            return Observation(now, now, 0, ((now, event),))
+        unit = TaskUnit("a", "independent partial", ("file.py", "partial.py"),
+                        contracts=(ContractSpec("file.py", ("full",)),
+                                   ContractSpec("partial.py", ("part",))))
+        processes = FakeProcesses(script)
+        runner = self.runner((unit,), processes)
+        def verify_partial(checkout, _, checked_unit, paths):
+            self.assertEqual(checked_unit.unit_id, unit.unit_id)
+            self.assertEqual(paths, ("partial.py",))
+            self.assertEqual((checkout / "file.py").read_text(), "VALUE = 0\n")
+            return Verification((checkout / "partial.py").is_file(), "independent partial passes")
+        runner.verify_partial = verify_partial
+        result = runner.run()
+        self.assertEqual(result.state.unit_statuses["a"], "blocked_contract_mismatch")
+        self.assertIn("def part", git(result.integration_repo, "show", f"{result.commit}:partial.py"))
+        self.assertTrue(any(event.event == "partial_integrated" for event in runner.store.events()))
+
+    def test_missing_memory_and_eta_block_dispatch_with_evidence(self):
+        self.meminfo.write_text("missing\n")
+        processes = FakeProcesses(lambda *_: self.fail("unexpected dispatch"))
+        units = (TaskUnit("a", "cold ETA", (), model="unknown"), TaskUnit("b", "no memory data", ()))
+        runner = self.runner(units, processes)
+        self.assertEqual(runner.run().state.status, "failed")
+        self.assertEqual([e.event for e in runner.store.events()][:2], ["missing_eta", "admission_blocked"])
+
+    def test_final_verification_failure_is_durable(self):
+        processes = FakeProcesses(lambda _, now: Observation(now, now, 0))
+        units = (TaskUnit("a", "viable", ()),)
+        runner = self.runner(units, processes, verify=lambda *_: Verification(False, "behavior failed"))
+        self.assertEqual(runner.run().state.status, "failed")
+        self.assertEqual(tuple(runner.store.events())[-1].data["evidence"], "behavior failed")
+        self.assertEqual(runner.run().state.status, "failed")
+        self.assertEqual(len(processes.attempts), 1)

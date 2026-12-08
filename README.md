@@ -1,9 +1,10 @@
 # agent-flow
 
-A goal-bounded local agent orchestration framework. The Session 1 core
-validates plans, checks host admission and Python contracts, and persists
-resumable run state. See [DESIGN.md](DESIGN.md) for the architecture and
-[HANDOFF.md](HANDOFF.md) for the execution and manager work queued for Session 2.
+A goal-bounded local agent orchestration framework. The harness validates
+plans, schedules isolated local workers, integrates verified changes, and
+recovers from the run journal. See [DESIGN.md](DESIGN.md) for the architecture
+and [HANDOFF.md](HANDOFF.md) for the public `agent_flow.manager.run_goal()`
+entry point and resume instructions.
 
 ## Run from a checkout
 

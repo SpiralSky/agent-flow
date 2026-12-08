@@ -1,69 +1,89 @@
 # Session 2 handoff
 
-Use [DESIGN.md](DESIGN.md) as the v1 specification. Its opening receipt
-identifies the approach episode. The Session 1 core lives in `src/agent_flow`.
-Run `PYTHONPATH=src python3 -m unittest discover -s tests -v` first. Keep
-execution Linux-local, Python 3.11+, and stdlib-only.
+Session 2 status is **v1 complete**. Session 2 extends the Session 1 baseline at
+`66e741c`. [DESIGN.md](DESIGN.md) remains the specification.
 
-The Session 1 workspace exposed `.git` as read-only. The ignored local
-`.agent-flow/session-1-initial.bundle` holds the verified initial `main`
-commit for import into this checkout when its Git metadata is writable.
+## Run and resume
 
-## Integrate against these interfaces
+Use `agent_flow.manager.run_goal()` on Linux with Python 3.11+ and local Git
+support for `merge-tree --write-tree`. No Python dependencies are required.
+Pass notes with explicit acceptance criteria, a structured request, or a
+`Goal`. Supply a `PlanManifest` or a planner callable that accepts the goal
+and a `Decision`. Set `eta_seconds` for units without an applicable seed.
+Supply a verifier callable that accepts a checkout path and the manifest and
+returns `Verification(passed, evidence, score=0)`.
 
-| Core | Session 2 use |
-| --- | --- |
-| `PlanManifest`, `TaskUnit`, `Goal` | Use strict JSON decoding. Freeze the exact manifest and base commit per run. Respect dependencies and compact planner tags. |
-| `StateStore`, `RunState` | Initialize sequence zero with `RunState.for_manifest`. Pass a proposed state with the last observed sequence to `record`, then keep the returned state. Use `resume` before retries after ambiguous writes. |
-| `TelemetryRecord` | `StateStore.events()` exposes ordered journal entries. `data` accepts scalar values. Use stable attempt IDs, commit IDs and evidence references for side-effect reconciliation. |
-| `harness` | Call `build_codex_home`, `worker_environment`, `check_admission`, `build_prompt`, `detect_write_conflicts(repo=...)`, and `check_contracts`. Check actual Git changes before integrating. |
-| `seeds`, `DecisionPolicy` | Use `eta_prior_seconds` and `deadline_seconds`. Request a bounded plan ETA for an unknown prior. |
+Pass `LocalProcesses(argv)` for a single worker command or
+`LocalProcesses(command_for_attempt)` for a per-unit command. Each command
+runs in a separate checkout and receives its bound prompt on stdin. Use stable
+`tool_id` values in JSON `tool_start` and `tool_end` events. An optional
+`tool` name identifies that tool across attempts. Plain output and JSON events
+both count as heartbeat activity. Report local workarounds with
+`plan_deviation`. Report an R8 stop with `boundary` and its `scope` and
+`reason`, or `blocked_contract_mismatch` and its `reason`. A contract stop may
+include `partial_paths`. Those changes require a separate `verify_partial`
+callback before integration.
 
-## Work packages
+Use a run directory outside the caller checkout or under an ignored directory
+such as `.agent-flow/`. Keep the run directory, run ID, Git repository, and
+plan consistent on restart. The local approval inbox is
+`Approvals(run_dir / "approvals.sqlite").requests()`. Record an explicit
+answer with `respond(request_id, allow=..., actor=...)`, then resume the same
+run. The runner passes a scoped approval receipt to the next attempt. Work
+that does not depend on a held unit can continue.
 
-- **`runner.py`** Build the scheduler, local Git checkout/merge adapters, and
-  a replaceable worker process adapter. Prepare both execution modes from
-  pinned commits, coordinate memory reservations, record attempts and their
-  outcomes, and enforce ownership and contracts. For `merge_all`, test
-  dependency failures and overlap order. For `pick_best`, test that losing
-  candidates never enter the accepted tree. Implement per-tool and heartbeat
-  timeouts, the ETA deadline, consecutive identical failure detection, and
-  bounded autofix inside owned paths. Persist intent before side effects and
-  use the level-triggered reconciler to settle interrupted launches or merges.
-  Test that an R8 block affects only the responsible unit and its dependents.
-- **`impact.py`** Trace deterministic blast radius from changed paths and
-  local Python import edges to transitive dependents and associated tests.
-  Use sorted output, support package-relative imports, and expose unresolved
-  dynamic edges so callers can widen verification. Include cycle coverage.
-- **`records.py`** Store immutable dispatch/outcome evidence linked by stable
-  IDs. Expose ingestion from journal and optimizer, cited inference updates
-  with deterministic decay on contradiction, and a separate decision mapping
-  from active inference plus goal tradeoff to cohorts and policy. Test
-  replay deduplication, contradiction aging, and shadow evaluation fields.
-- **`approvals.py`** Expose explicit allow, hold, and escalate decisions.
-  Persist requests, explicit responses, preferences and random audit outcomes
-  with rule and actor provenance. Test pending, expired, denied, and authorized
-  requests. Keep actions held while a request is unanswered.
-- **`optimizer.py`** Accept explicit pre-run opt-in or user cadence, fix the
-  baseline and evaluation measures, run bounded comparisons, and write both
-  sides to records. Test disabled behavior, opt-in, and idempotent evaluation
-  records. Wire goal intake, coupled planning, and final goal acceptance
-  around the runner in the Session 2 entry point.
+Inspect the result via `RunResult.state`, `RunResult.commit`, and
+`RunResult.integration_repo`. The integration repository keeps its checkout
+pinned to the base. Its `agent-flow-accepted` ref advances as units integrate.
+Use the final run status to determine whether the combined tree passed
+acceptance. In `pick_best`, the largest passing verifier score wins, with
+lexical unit ID as the tie-breaker. Candidate and outcome evidence stays in
+the journal and Records.
 
-Runner and impact can begin against the core. The records and approvals
-interfaces can be built alongside them. Agree on their callable interfaces
-before wiring optimizer and the Session 2 entry point. Keep process and Git
-adapters injectable so the smoke test exercises real repositories with
-scripted workers and no credentials or network calls.
+## Delivered
 
-## Cross-repo smoke test
+- `impact.py` traces local Python import closure and associated tests, with
+  unresolved dynamic edges surfaced for callers choosing verification scope.
+- `records.py` deduplicates journal and optimizer evidence and keeps cited
+  inference revisions, contradiction decay, and tradeoff-specific policy
+  decisions. Shadow scoring requires predeclared measures, matched completed
+  run groups, and improvement over both comparators.
+- `approvals.py` persists requests, preferences, explicit answers, and sampled
+  auto-action audit outcomes with rule and actor provenance.
+- `runner.py` and `_worker.py` implement the local Git and process adapters,
+  parallel scheduling, admission, ownership and contract gates, watchdogs,
+  and journal-based launch and integration recovery.
+- `optimizer.py` runs opt-in bounded comparisons and stores both outcomes.
+  `manager.py` implements goal intake, plan selection, execution, and final
+  acceptance through the public Python API.
 
-Create two disposable Git repositories with different layouts and initialize
-a run for each using the public entry point. Exercise `merge_all` on one
-(dependency, write overlap, and recovery after a simulated crash) and
-`pick_best` on the other (two viable candidates, a deterministic winner).
-Verify the accepted tree, caller checkout integrity, clean worker environments,
-persistent records, and journal replay. Include an R8 boundary hold and
-confirm it remains held across restart until an explicit response. Finish
-with the existing unit command and the smoke test, then record measured
-runtime and any gaps against the v1 spec.
+## Verification
+
+The Session 1 baseline passed 25 tests in 0.552 seconds. The requested
+`PYTHONPATH=src python3 -m unittest discover -s tests -v` passed all 44 tests
+in 20.033 seconds on Python 3.14.9. The same suite passed all 44 tests in
+18.368 seconds on Python 3.11.15.
+The cross-repo test creates two disposable repositories and uses scripted
+local workers. It verifies dependency and overlap ordering, launch and merge
+evidence, merge recovery, an R8 hold across restart, deterministic
+candidate selection, isolated worker configuration, and caller checkout
+integrity. It uses no credentials or network calls.
+
+The workspace Git metadata is read-only. The verified bundle at
+`.agent-flow/session-2-v1.bundle` carries the Session 2 commit on `main` and
+its Session 1 ancestry.
+
+## Remaining gaps against DESIGN.md
+
+- Goal interpretation, planning, worker commands, and behavioral acceptance
+  are injected by the caller. The approval inbox is local. Interactive chat
+  intake and notification delivery require an application adapter.
+- The optional integration-wave policy field is recorded for planners.
+  The runner currently integrates in dependency and overlap order.
+- Authorization receipts and isolated Git and worker environments support
+  cooperating local workers. OS-level filesystem, network, and credential
+  restrictions depend on launcher permissions. The watchdog stops reported
+  R8 boundaries and process groups.
+- Optimizer cadence is evaluated on manager invocation. Shadow promotion
+  has no automatic effect on worker selection. Real workload data is still
+  needed to calibrate the Day-1 priors and qualify predictors.
