@@ -5,3 +5,15 @@ __pycache__/
 build/
 dist/
 .agent-flow/
+.env
+.env.*
+*.sqlite
+*.sqlite-*
+*.db
+*.log
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.claude/
+.codex/
+.DS_Store
