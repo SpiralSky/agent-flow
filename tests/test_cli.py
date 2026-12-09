@@ -84,6 +84,66 @@ class CLITests(unittest.TestCase):
         fetch_head.write_text("sentinel\n")
         return target, run, integration, fetch_head
 
+    def test_batch_and_backlog_adapters(self):
+        spec = self.repo / "spec.json"
+        for command in ("batch", "backlog"):
+            for failed in (False, True):
+                outcome = {"failed": int(failed), "status": "stopped" if failed else "passed"}
+                with self.subTest(command=command, failed=failed), \
+                        patch(f"agent_flow.cli.load_{command}", return_value=("item",)) as load, \
+                        patch(f"agent_flow.cli.run_{command}", return_value=outcome) as run:
+                    result = self.cli(command, spec)
+                    self.assertEqual(result.returncode, int(failed))
+                    self.assertEqual(json.loads(result.stdout), outcome)
+                    load.assert_called_once_with(spec)
+                    if command == "batch":
+                        run.assert_called_once_with(("item",), max_parallel=2, records_db=None,
+                                                    auth_source=None, codex_bin=None)
+                    else:
+                        run.assert_called_once_with(Path.cwd(), spec.with_name("spec.json.runs"),
+                            ("item",), auto_apply=False, stop_on_failure=True, records_db=None,
+                            auth_source=None, codex_bin=None)
+            with patch(f"agent_flow.cli.load_{command}", side_effect=ValueError("bad spec")):
+                self.assertEqual(self.cli(command, spec).returncode, 2)
+        common = ["--records-db", "db", "--auth-source", "auth", "--codex-bin", "binary"]
+        with patch("agent_flow.cli.load_batch", return_value=()), \
+                patch("agent_flow.cli.run_batch", return_value={"failed": 0}) as run:
+            self.assertEqual(self.cli("batch", spec, "--max-parallel", "4", *common).returncode, 0)
+            self.assertEqual(run.call_args.kwargs, {"max_parallel": 4, "records_db": Path("db"),
+                "auth_source": Path("auth"), "codex_bin": "binary"})
+        with patch("agent_flow.cli.load_backlog", return_value=()), \
+                patch("agent_flow.cli.run_backlog", return_value={"status": "passed"}) as run:
+            self.assertEqual(self.cli("backlog", spec, "--auto-apply", "--continue-on-failure", *common).returncode, 0)
+            self.assertEqual(run.call_args.kwargs, {"auto_apply": True, "stop_on_failure": False,
+                "records_db": Path("db"), "auth_source": Path("auth"), "codex_bin": "binary"})
+
+    def test_environment_delivery_and_resume(self):
+        repo, run_dir, args = self.run_command("value.py", "def value(): return 0\n", "def value(): return 42\n")
+        binary = self.repo / "fake-codex"
+        source = binary.read_text().replace('    Path(filename).write_text(updated)',
+            '    import os\n    assert os.environ["FLOW_TEST"] == "last=part"\n    assert os.environ["FLOW_EMPTY"] == ""\n    Path(filename).write_text(updated)')
+        binary.write_text(source)
+        args.extend(["--env", "FLOW_TEST=first", "--env", "FLOW_TEST=last=part", "--env", "FLOW_EMPTY="])
+        verify = "test \"$FLOW_TEST\" = 'last=part' && test -z \"$FLOW_EMPTY\""
+        result = self.invoke_run(args, verify)
+        self.check_run(result, repo, run_dir, "value.py", "def value(): return 42\n", passed=True)
+        settings = json.loads((run_dir / "run_config.json").read_text())
+        self.assertEqual(settings["extra_env"], {"FLOW_TEST": "last=part", "FLOW_EMPTY": ""})
+        with patch("agent_flow.cli.run_goal") as run:
+            run.return_value = SimpleNamespace(run=SimpleNamespace(state=SimpleNamespace(status="passed", unit_statuses={}),
+                commit=None, integration_repo=run_dir), decision_id="id", record_ids=())
+            self.assertEqual(self.cli("resume", run_dir).returncode, 0)
+            self.assertEqual(run.call_args.kwargs["extra_env"], settings["extra_env"])
+            self.assertTrue(run.call_args.kwargs["verify"](repo, None).passed)
+            del settings["extra_env"]
+            (run_dir / "run_config.json").write_text(json.dumps(settings))
+            self.assertEqual(self.cli("resume", run_dir).returncode, 0)
+            self.assertEqual(run.call_args.kwargs["extra_env"], {})
+        for invalid in ("BAD", "=value"):
+            result = self.invoke_run([*args, "--env", invalid], "true")
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("--env", result.stderr)
+
     def test_apply_dry_run_apply_and_idempotence(self):
         target, run, integration, fetch_head = self.apply_fixture()
         before = git(target, "rev-parse", "HEAD")
@@ -404,7 +464,7 @@ class CLITests(unittest.TestCase):
             "tool_timeout": 12, "codex_bin": str((self.repo / "fake-codex").resolve()),
             "auth_source": str(auth.resolve()), "records_db": None,
             "model": "worker-fixture", "effort": "medium",
-            "planner_model": "planner-fixture", "planner_effort": "high",
+            "planner_model": "planner-fixture", "planner_effort": "high", "extra_env": {},
         })
         self.assertNotIn("secret-fixture", settings_text)
         manifest_bytes = (run_dir / "manifest.json").read_bytes()

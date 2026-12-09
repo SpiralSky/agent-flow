@@ -1,4 +1,6 @@
+import os
 import tempfile
+from unittest.mock import patch
 import unittest
 from pathlib import Path
 
@@ -87,6 +89,30 @@ class RunnerTests(unittest.TestCase):
                       path, processes, verify or (lambda *_: Verification(True, "passed")),
                       limits=limits, meminfo=self.meminfo, clock=lambda: processes.now,
                       sleep=processes.advance)
+
+    def test_extra_env_precedence_and_resume(self):
+        class CrashBeforeLaunch(FakeProcesses):
+            def launch(self, attempt, lock_fd):
+                raise SimulatedCrash
+
+        units = (TaskUnit("a", "work", ()),)
+        manifest = PlanManifest(self.goal, units, RULES)
+        options = dict(meminfo=self.meminfo, extra_env={"PATH": "/override", "PYTHONPATH": "/modules"})
+        with patch.dict(os.environ, {"WORKER_HOST_VALUE": "inherited", "HOME": "/host"}):
+            with self.assertRaises(SimulatedCrash):
+                Runner(self.repo, self.root / "env", manifest, "env",
+                       CrashBeforeLaunch(None), lambda *_: Verification(True, "ok"), **options).run()
+            processes = FakeProcesses(lambda _, now: Observation(now, now, 0))
+            runner = Runner(self.repo, self.root / "env", manifest, "env", processes,
+                            lambda *_: Verification(True, "ok"), meminfo=self.meminfo,
+                            clock=lambda: processes.now, sleep=processes.advance)
+            runner.run()
+        env = processes.attempts[0].environment
+        self.assertEqual(env["PATH"], "/override")
+        self.assertEqual(env["PYTHONPATH"], "/modules")
+        self.assertEqual(env["WORKER_HOST_VALUE"], "inherited")
+        self.assertNotEqual(env["HOME"], "/host")
+        self.assertTrue(processes.attempts[0].path_overridden)
 
     def test_parallel_processes_and_dependencies(self):
         def script(attempt, now):

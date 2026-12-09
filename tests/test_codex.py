@@ -31,7 +31,12 @@ assert Path(args[args.index("-C") + 1]) == Path.cwd()
 home = Path(os.environ["CODEX_HOME"])
 assert Path(os.environ["HOME"]) == home
 assert Path(os.environ["XDG_CONFIG_HOME"]).parent == home
-assert "HOST_TEST_SECRET" not in os.environ
+if "ENV_OVERRIDE_TEST" in os.environ:
+    assert os.environ["PATH"] == os.environ["ENV_OVERRIDE_TEST"]
+    assert os.environ["PYTHONPATH"] == "/override/modules"
+    assert os.environ["HOST_TEST_SECRET"] == "private"
+else:
+    assert "HOST_TEST_SECRET" not in os.environ
 found = {path.name for path in home.iterdir()}
 assert found in ({"auth.json", "config.toml"}, {"config.toml"})
 prompt = sys.stdin.read()
@@ -206,7 +211,7 @@ class CodexTests(unittest.TestCase):
                 self.assertEqual(call.call_count, 1)
 
     def run_worker(self, objective, *, config=None, tool_seconds=2,
-                   model="worker-model", effort="medium"):
+                   model="worker-model", effort="medium", extra_env=None):
         repo = create_repo(self.root, "repo", {
             "file.py": "def value(): return 0\n",
             "AGENTS.md": "Inherited instructions\n",
@@ -228,10 +233,19 @@ class CodexTests(unittest.TestCase):
         limits = Limits(heartbeat_seconds=5, tool_seconds=tool_seconds, retries=0, poll_seconds=0.02)
         with patch.dict(os.environ, {"CODEX_HOME": str(self.host), "HOST_TEST_SECRET": "private"}):
             result = run_goal(repo, run_dir, "codex", self.goal, planner=manifest,
-                              processes=processes, verify=verify, limits=limits, meminfo=meminfo)
+                              processes=processes, verify=verify, limits=limits, meminfo=meminfo,
+                              extra_env=extra_env)
         attempt, = run_dir.glob("attempt-*")
         events = tuple(StateStore(run_dir / "state.json").events())
         return result.run, attempt, processes.observe(attempt), events
+
+    def test_explicit_environment_path_wins_over_launcher_path(self):
+        path = str(self.root / "bin")
+        result, _, observed, _ = self.run_worker(
+            "Set value", extra_env={"PATH": path, "ENV_OVERRIDE_TEST": path,
+                                    "PYTHONPATH": "/override/modules"})
+        self.assertEqual(result.state.status, "passed")
+        self.assertEqual(observed.exit_code, 0)
 
     def test_worker_integrates_and_records_tools_usage_and_clean_home(self):
         before = {path.name: (path.read_bytes(), path.stat().st_mode, path.stat().st_mtime_ns)

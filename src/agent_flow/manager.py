@@ -47,7 +47,8 @@ def _safe_eta_multiplier(records_db, repo_key, model, effort):
 def run_goal(repo, run_dir, run_id, request, *, planner, processes, verify,
              goal_id=None, acceptance_criteria=(), tradeoff="balanced",
              records: Records | None = None, comparison: Comparison | None = None, evaluate=None,
-             now=lambda: datetime.now(UTC), on_manifest=None, **runner_options) -> ManagedResult:
+             now=lambda: datetime.now(UTC), on_manifest=None,
+             extra_env: dict[str, str] | None = None, **runner_options) -> ManagedResult:
     """Run a goal using a callable planner (goal, decision) or a frozen manifest.
 
     The verifier is an explicit, local callback (checkout, manifest) returning
@@ -98,7 +99,8 @@ def run_goal(repo, run_dir, run_id, request, *, planner, processes, verify,
             evidence.path, repo_key, model, effort)
     # The runner independently serializes execution and checks the frozen plan.
     runner = Runner(repo, directory, manifest, run_id, processes, verify,
-                    policy=decision.policy, run_context={"decision_id": decision_id}, **runner_options)
+                    policy=decision.policy, run_context={"decision_id": decision_id},
+                    extra_env=extra_env, **runner_options)
     try:
         result = runner.run()
     finally:

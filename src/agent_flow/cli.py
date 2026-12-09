@@ -15,6 +15,8 @@ from pathlib import Path
 
 from ._worker import atomic_json
 from .approvals import Approvals
+from .batch import load_batch, run_batch
+from .backlog import load_backlog, run_backlog
 from .codex import CodexConfig, CodexProcesses, codex_planner
 from .harness import MEMORY_KIB, check_contracts, detect_write_conflicts, mem_available_kib
 from .manager import run_goal
@@ -40,6 +42,13 @@ def _tool_timeout(value: str) -> float:
 
 
 def _run(args):
+    extra_env = {}
+    for item in args.env:
+        key, separator, value = item.partition("=")
+        if not separator or not key:
+            raise ValidationError("--env must be KEY=VAL with a non-empty key")
+        extra_env[key] = value
+    args.extra_env = extra_env
     repo = args.repo.expanduser().resolve(strict=True)
     directory = args.run_dir.expanduser().resolve()
     objective = (args.goal_file.expanduser().read_text(encoding="utf-8").rstrip("\n")
@@ -89,7 +98,8 @@ def _execute(args, repo, directory, run_id, goal, manifest):
                 "auth_source": str(auth) if auth is not None else None,
                 "records_db": str(records_path) if records_path is not None else None,
                 "model": args.model, "effort": args.effort,
-                "planner_model": args.planner_model, "planner_effort": args.planner_effort}
+                "planner_model": args.planner_model, "planner_effort": args.planner_effort,
+                "extra_env": args.extra_env}
 
     def publish(frozen):
         path = directory / "manifest.json"
@@ -103,11 +113,13 @@ def _execute(args, repo, directory, run_id, goal, manifest):
     def verify(checkout, _):
         result = subprocess.run(args.verify_cmd, cwd=checkout, shell=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                encoding="utf-8", errors="replace")
+                                encoding="utf-8", errors="replace",
+                                env={**os.environ, **args.extra_env})
         return Verification(result.returncode == 0, result.stdout)
 
     managed = run_goal(repo, directory, run_id, goal, planner=planner,
                        processes=CodexProcesses(config), verify=verify, on_manifest=publish,
+                       extra_env=args.extra_env,
                        worker_model=args.model, worker_effort=args.effort,
                        limits=Limits(tool_seconds=args.tool_timeout),
                        records=Records(records_path) if records_path is not None else None)
@@ -132,6 +144,7 @@ def _resume(args):
         if name in ("codex_bin", "auth_source", "records_db") and value is not None:
             value = Path(value)
         setattr(args, name, value)
+    args.extra_env = settings.get("extra_env", {})
     repo = Path(settings["repo"]).expanduser().resolve(strict=True)
     return _execute(args, repo, directory, settings["run_id"], manifest.goal, manifest)
 
@@ -273,7 +286,21 @@ def main(argv: list[str] | None = None) -> int:
     decision.add_argument("--deny", action="store_true")
     approve.add_argument("--actor", required=True)
     commands.add_parser("check-host", help="report live memory admission")
+    batch = commands.add_parser("batch", help="run a batch of goals")
+    batch.add_argument("spec", type=Path)
+    batch.add_argument("--max-parallel", type=int, default=2)
+    batch.add_argument("--records-db", type=Path)
+    batch.add_argument("--auth-source", type=Path)
+    batch.add_argument("--codex-bin")
+    backlog = commands.add_parser("backlog", help="run a backlog of goals")
+    backlog.add_argument("spec", type=Path)
+    backlog.add_argument("--auto-apply", action="store_true")
+    backlog.add_argument("--continue-on-failure", action="store_true")
+    backlog.add_argument("--records-db", type=Path)
+    backlog.add_argument("--auth-source", type=Path)
+    backlog.add_argument("--codex-bin")
     run = commands.add_parser("run", help="plan, execute, and verify a goal with Codex")
+    run.add_argument("--env", action="append", default=[], metavar="KEY=VAL")
     run.add_argument("--repo", required=True, type=Path)
     run.add_argument("--run-dir", required=True, type=Path)
     run.add_argument("--run-id")
@@ -308,6 +335,20 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         match args.command:
+            case "batch":
+                result = run_batch(load_batch(args.spec), max_parallel=args.max_parallel,
+                                   records_db=args.records_db, auth_source=args.auth_source,
+                                   codex_bin=args.codex_bin)
+                print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+                return int(result["failed"] > 0)
+            case "backlog":
+                result = run_backlog(Path.cwd(), args.spec.with_name(args.spec.name + ".runs"),
+                                     load_backlog(args.spec), auto_apply=args.auto_apply,
+                                     stop_on_failure=not args.continue_on_failure,
+                                     records_db=args.records_db, auth_source=args.auth_source,
+                                     codex_bin=args.codex_bin)
+                print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+                return int(result["status"] != "passed")
             case "run":
                 return _run(args)
             case "resume":
